@@ -221,6 +221,9 @@ window.__ModuleLoader__.load({
       stateChecklistHint: '勾选只在本页有效、不会上报。中两条以上说明这个对话在失去保真度，该先写条例。',
       stateChecklistWarn: '中了两条以上：现在就该更新项目条例，然后换对话。',
       stateLimitNote: '说明：它测不出模型"累不累"——没有那个通道。它测的是上下文饱和，那才是"对话变长后状态变差"的真正原因。',
+      stateUpdatedAt: '更新于',
+      stateRefreshFailed: '刷新失败',
+      stateStaleHint: '下面是上一次成功读到的数字，可能已经变了。',
     }
     const DICT_EN = {
       panel: 'Dev Env',
@@ -369,6 +372,9 @@ window.__ModuleLoader__.load({
       stateChecklistHint: 'Ticking is local to this tab and never reported. Two or more means this conversation is losing fidelity — write the clause first.',
       stateChecklistWarn: 'Two or more: update the project clause now, then move to a new conversation.',
       stateLimitNote: 'Note: this cannot measure whether the model is tired — there is no channel for that. It measures context saturation, which is the real cause of answers getting worse as a conversation grows.',
+      stateUpdatedAt: 'Updated',
+      stateRefreshFailed: 'Refresh failed',
+      stateStaleHint: 'These numbers are from the last successful read and may be out of date.',
       clauseReorder: 'drag to reorder',
       editOpen: 'Edit raw fields',
       editClose: 'Hide raw fields',
@@ -1665,9 +1671,15 @@ window.__ModuleLoader__.load({
      */
     function DevEnvStateView(props) {
       const sessionId = sessionIdFrom(props)
-      const [state, setState] = React.useState(null)
-      const [error, setError] = React.useState(null)
-      const [ticked, setTicked] = React.useState({})
+      // 数字与"这是哪一段对话的数字"绑在一起。切换会话时旧数字必须立刻消失，而不是等新数据回来：
+      // 这个页签的全部价值就是那个数说的是**当前**这段对话，慢一帧也是错的。
+      const [loaded, setLoaded] = React.useState(null) // { sessionId, state, at }
+      // 失败和数字分开记：一次刷新失败不代表上一次读到的数字没了，但也不能继续冒充"现在的"。
+      const [failure, setFailure] = React.useState(null) // { sessionId, message, at }
+      // 勾选也按会话隔离：上一段对话里"我重复了已纠正的错"不该跟着带到这一段。
+      // 存成 { sessionId: { symptomId: true } }，而不是"当前会话的勾选"——后者需要一个额外的
+      // 会话标记，而那个标记在读旧闭包时会和实际会话错位。
+      const [tickedBySession, setTickedBySession] = React.useState({})
 
       React.useEffect(() => {
         if (!sessionId) return undefined
@@ -1676,10 +1688,13 @@ window.__ModuleLoader__.load({
         const load = () => {
           api(`/state?sessionId=${encodeURIComponent(sessionId)}&lang=${currentLang}`)
             .then((payload) => {
-              if (alive) setState(payload.state)
+              if (!alive) return
+              setLoaded({ sessionId, state: payload.state, at: Date.now() })
+              // 成功就清掉上一次的失败：一条早已恢复的失败不该一直挂在页面上。
+              setFailure(null)
             })
             .catch((err) => {
-              if (alive) setError(String((err && err.message) || err))
+              if (alive) setFailure({ sessionId, message: String((err && err.message) || err), at: Date.now() })
             })
         }
         load()
@@ -1693,8 +1708,13 @@ window.__ModuleLoader__.load({
       const shell = (body) => h('div', { className: 'dsh-de-state' }, h('style', null, BASE_CSS + STATE_CSS), body)
 
       if (!sessionId) return shell(h('div', { className: 'dsh-de-msg' }, t('handoffNoSession')))
-      if (!state) return shell(h('div', { className: 'dsh-de-msg' }, error || t('loading')))
+      // 只认**当前会话**的数据。切换会话的那一刻，旧会话的数字在这里就不成立了。
+      const current = loaded && loaded.sessionId === sessionId ? loaded : null
+      const failed = failure && failure.sessionId === sessionId ? failure : null
+      if (!current) return shell(h('div', { className: 'dsh-de-msg' }, failed ? failed.message : t('loading')))
 
+      const state = current.state
+      const shownTicks = tickedBySession[sessionId] || {}
       const pressure = state.pressure || {}
       const ratio = typeof pressure.ratio === 'number' ? pressure.ratio : null
       const band = (state.bands || []).find((row) => row.id === pressure.band) || null
@@ -1706,7 +1726,7 @@ window.__ModuleLoader__.load({
           : pressure.band === 'hot'
             ? 'var(--dsw-alias-state-warn-primary)'
             : 'var(--dsw-alias-brand-primary)'
-      const tickCount = Object.values(ticked).filter(Boolean).length
+      const tickCount = Object.values(shownTicks).filter(Boolean).length
       const num = (value) => (typeof value === 'number' ? value.toLocaleString() : '—')
 
       return shell(
@@ -1715,6 +1735,15 @@ window.__ModuleLoader__.load({
           null,
           h('h2', { className: 'dsh-de-stateh' }, t('stateTab')),
           h('div', { className: 'dsh-de-pickq' }, t('stateIntro')),
+          // 这些数字有多新，必须写在数字旁边。轮询失败时仍保留上一次的数字（它没有错，只是旧了），
+          // 但要说清楚"刷新失败"和"上次更新于何时"——否则一串旧数字会被当成现在的状态。
+          failed
+            ? h(
+                'div',
+                { className: 'dsh-de-err', role: 'alert' },
+                `${t('stateRefreshFailed')}：${failed.message} · ${t('stateUpdatedAt')} ${timeText(current.at)} · ${t('stateStaleHint')}`,
+              )
+            : h('div', { className: 'dsh-de-setwhy' }, `${t('stateUpdatedAt')} ${timeText(current.at)}`),
 
           // 主视觉：一根饱和度条 + 一个大数字——"调用的数字"里最需要被看见的那个。
           h(
@@ -1755,8 +1784,13 @@ window.__ModuleLoader__.load({
                 { className: 'dsh-de-statecheck', key: symptom.id },
                 h('input', {
                   type: 'checkbox',
-                  checked: Boolean(ticked[symptom.id]),
-                  onChange: (event) => setTicked((cur) => Object.assign({}, cur, { [symptom.id]: event.target.checked })),
+                  checked: Boolean(shownTicks[symptom.id]),
+                  onChange: (event) =>
+                    setTickedBySession((cur) =>
+                      Object.assign({}, cur, {
+                        [sessionId]: Object.assign({}, cur[sessionId] || {}, { [symptom.id]: event.target.checked }),
+                      }),
+                    ),
                 }),
                 h('span', null, currentLang === 'zh' ? symptom.zh : symptom.en),
               ),

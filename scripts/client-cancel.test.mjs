@@ -2124,6 +2124,49 @@ export async function runClientCancelTests(harness) {
       }
     })
 
+    await harness.check('a failed refresh keeps the last numbers but says they are stale', async () => {
+      // The old code left the previous numbers in place with no indication that the poll had failed:
+      // a user reading "75.0%" had no way to know it was from ten minutes ago.
+      let calls = 0
+      await mountView('dev-env-state', {
+        '/state': () => {
+          calls += 1
+          return calls === 1 ? stateBody() : { status: 500, body: { ok: false, error: 'tokenMeter 读不到' } }
+        },
+      })
+      if (!visibleTextOf(tree).includes('75.0%')) throw new Error('the first read should be drawn')
+      await advance(11_000)
+      await flush()
+      const text = visibleTextOf(tree)
+      if (!text.includes('75.0%')) throw new Error('a failed refresh must not blank the last numbers')
+      if (!text.includes('刷新失败')) throw new Error(`the failed refresh must be visible: ${text.slice(0, 240)}`)
+      if (!text.includes('tokenMeter 读不到')) throw new Error('the reason should be shown')
+      if (!text.includes('更新于')) throw new Error('it must say when the numbers were last updated')
+      if (!text.includes('可能已经变了')) throw new Error('stale numbers must be labelled as stale')
+    })
+
+    await harness.check('switching conversations clears the numbers and the checklist', async () => {
+      // State was fetched per session but never reset when the tab moved to another conversation, so
+      // the first frame of the new conversation showed the previous one's percentage and ticks.
+      await mountView('dev-env-state', { '/state': stateBody() })
+      const boxes = allNodes(tree).filter((node) => node.type === 'input')
+      if (!boxes.length) throw new Error('the checklist should be present')
+      boxes[0].props.onChange({ target: { checked: true } })
+      await flush()
+
+      viewProps = { standard: { sessionId: 's-other' } }
+      renderView('dev-env-state')
+      // Before the new read returns, the previous conversation's numbers must already be gone.
+      const switching = visibleTextOf(tree)
+      if (switching.includes('75.0%') || switching.includes('210')) {
+        throw new Error(`stale numbers from the previous conversation: ${switching.slice(0, 200)}`)
+      }
+      await flush()
+      const fresh = allNodes(tree).filter((node) => node.type === 'input')
+      if (!fresh.length) throw new Error('the new conversation should draw its own checklist')
+      if (fresh[0].props.checked === true) throw new Error("the previous conversation's tick must not carry over")
+    })
+
     // ------------------------------------------------------------ clause dock (above the composer)
 
     await harness.check('the dock asks to seed exactly once per conversation', async () => {
