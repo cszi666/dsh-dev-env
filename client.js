@@ -1259,6 +1259,11 @@ window.__ModuleLoader__.load({
       const [over, setOver] = React.useState(null)
       const [draft, setDraft] = React.useState('')
       const [editing, setEditing] = React.useState(null)
+      // 重命名的草稿留在本地。原来输入框直接绑在任务上、每个键都写一次：中文输入法的合成期
+      // 就开始写盘，而回包又会把输入框覆盖成服务端那一版——打到一半的字会跳回旧值。
+      const [editText, setEditText] = React.useState('')
+      // Esc 之后输入框卸载时可能还会补一个 blur；这个标记防止那次 blur 把"取消"提交上去。
+      const cancelEditRef = React.useRef(false)
 
       /** 改一项就整份写回：每条一次请求会让连续拖动变成一串请求。 */
       const commit = (next) => onSave(listName, next, groupKey)
@@ -1266,6 +1271,24 @@ window.__ModuleLoader__.load({
       const toggle = (id) => commit(tasks.map((row) => (row.id === id ? Object.assign({}, row, { done: !row.done }) : row)))
       const remove = (id) => commit(tasks.filter((row) => row.id !== id))
       const rename = (id, text) => commit(tasks.map((row) => (row.id === id ? Object.assign({}, row, { text }) : row)))
+
+      const startEdit = (task) => {
+        cancelEditRef.current = false
+        setEditing(task.id)
+        setEditText(task.text)
+      }
+
+      /** 只在 blur / Enter 时落一次盘。空名字不提交——"取消"不等于把任务清空。 */
+      const finishEdit = (task) => {
+        setEditing(null)
+        if (cancelEditRef.current) {
+          cancelEditRef.current = false
+          return
+        }
+        const text = editText.trim()
+        if (!text || text === task.text) return
+        rename(task.id, text)
+      }
 
       const add = () => {
         const text = draft.trim()
@@ -1328,18 +1351,27 @@ window.__ModuleLoader__.load({
                 editing === task.id
                   ? h('input', {
                       className: 'dsh-de-taskedit',
-                      value: task.text,
-                      onChange: (event) => rename(task.id, event.target.value),
-                      onBlur: () => setEditing(null),
+                      value: editText,
+                      // 点开就能直接打字：要改名的人不该先点一下输入框。
+                      autoFocus: true,
+                      onChange: (event) => setEditText(event.target.value),
+                      onBlur: () => finishEdit(task),
                       onKeyDown: (event) => {
-                        if (event.key === 'Enter') setEditing(null)
+                        // 输入法合成期的 Enter 是"选词"，不是"提交改名"——提交了就会把半句话存下来。
+                        if (event.isComposing || (event.nativeEvent && event.nativeEvent.isComposing)) return
+                        if (event.key === 'Enter') {
+                          finishEdit(task)
+                        } else if (event.key === 'Escape') {
+                          cancelEditRef.current = true
+                          setEditing(null)
+                        }
                       },
                     })
                   : h(
                       'span',
                       {
                         className: `dsh-de-tasktext${task.done ? ' done' : ''}`,
-                        onClick: () => setEditing(task.id),
+                        onClick: () => startEdit(task),
                         title: t('taskEditHint'),
                       },
                       task.text,

@@ -1717,6 +1717,77 @@ export async function runClientCancelTests(harness) {
       if (todo.length !== 2) throw new Error('ticking must not drop the other task')
     })
 
+    /** The inline rename field: it is the only task input that opens with focus. */
+    const renameField = (root) =>
+      allNodes(root).find(
+        (node) => node.type === 'input' && node.props && node.props.className === 'dsh-de-taskedit' && node.props.autoFocus === true,
+      )
+    const taskLabel = (root, text) =>
+      allNodes(root).find(
+        (node) =>
+          node.type === 'span' &&
+          node.props &&
+          typeof node.props.className === 'string' &&
+          node.props.className.includes('dsh-de-tasktext') &&
+          textOf(node).trim() === text,
+      )
+
+    await harness.check('renaming a task writes once on blur, not on every keystroke', async () => {
+      // The input used to be bound straight to the task, so every key posted the whole record and the
+      // response then rewrote the input — in the middle of an IME composition the half-typed text
+      // jumped back to the stored value. A local draft written once on blur has neither problem.
+      await mountView('dev-env-handoff', clauseRoutes(clauseRecord()))
+      const label = taskLabel(tree, '写测试')
+      if (!label) throw new Error('the task text should be there to click')
+      label.props.onClick()
+      drainRenders()
+
+      const field = renameField(tree)
+      if (!field) throw new Error('clicking the text should open the rename field')
+      if (field.props.value !== '写测试') throw new Error(`the field should start from the current text, got ${JSON.stringify(field.props.value)}`)
+
+      // Two keystrokes: no write yet.
+      setValue(renameField(tree), '写测试改')
+      drainRenders()
+      setValue(renameField(tree), '写测试改好')
+      drainRenders()
+      if (fetchCalls.some((call) => call.method === 'POST')) throw new Error('typing must not write to the server')
+
+      // An Enter during IME composition is "pick a candidate", not "commit".
+      renameField(tree).props.onKeyDown({ key: 'Enter', isComposing: true })
+      drainRenders()
+      if (fetchCalls.some((call) => call.method === 'POST')) throw new Error('an IME Enter must not commit the rename')
+
+      renameField(tree).props.onBlur()
+      await flush()
+      const posted = fetchCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/handoff'))
+      if (posted.length !== 1) throw new Error(`expected exactly one write, got ${posted.length}`)
+      const todo = posted[0].body.record.handoff.todo
+      const renamed = todo.find((row) => row.id === 't1')
+      if (!renamed || renamed.text !== '写测试改好') {
+        throw new Error(`the commit must carry the final text, got ${JSON.stringify(renamed)}`)
+      }
+      if (todo.length !== 2) throw new Error('renaming must keep the other task')
+    })
+
+    await harness.check('Esc while renaming keeps the old text and writes nothing', async () => {
+      await mountView('dev-env-handoff', clauseRoutes(clauseRecord()))
+      taskLabel(tree, '写测试').props.onClick()
+      drainRenders()
+      setValue(renameField(tree), '不要了')
+      drainRenders()
+
+      const field = renameField(tree)
+      field.props.onKeyDown({ key: 'Escape' })
+      drainRenders()
+      // A browser can deliver a blur while the field unmounts; that blur must not commit the draft.
+      field.props.onBlur()
+      await flush()
+      if (fetchCalls.some((call) => call.method === 'POST')) throw new Error('Escape must not write anything')
+      if (!taskLabel(tree, '写测试')) throw new Error('the old text must still be there')
+      if (taskLabel(tree, '不要了')) throw new Error('the discarded draft must not be shown as the task')
+    })
+
     /** Three tasks in three different groups: the shape that exposes the grouping bug. */
     const groupedRecord = () =>
       clauseRecord({
