@@ -333,7 +333,7 @@ export async function runClientCancelTests(harness) {
       if (pending.length) {
         // Resolve every request that is waiting: the panel fires its inventory and jobs calls
         // together, and neither can proceed while the other is outstanding.
-        for (const settle of [...pending]) settle()
+        for (const entry of [...pending]) entry.settle()
         await drain()
         continue
       }
@@ -346,6 +346,26 @@ export async function runClientCancelTests(harness) {
       break
     }
     await drain()
+  }
+
+  /**
+   * Settle only the in-flight requests a predicate names, leaving the rest pending.
+   *
+   * `flush()` settles everything, which is right for "let the page finish loading" but useless for a
+   * concurrency check: it cannot finish one install while the other keeps running.
+   */
+  const settleWhere = async (match) => {
+    const targets = pending.filter(match)
+    if (!targets.length) throw new Error(`no pending request matched (${pending.map((entry) => entry.path).join(', ')})`)
+    for (const entry of targets) entry.settle()
+    await drain()
+  }
+
+  /** Run the state updates a handler queued, the way a click flushes them. */
+  const drainRenders = () => {
+    const items = [...react.queue]
+    react.queue.clear()
+    for (const item of items) item()
   }
 
   /**
@@ -499,11 +519,16 @@ export async function runClientCancelTests(harness) {
         ? mock({ path: target, method, body })
         : { status: 404, body: { ok: false, error: 'no route in the test double' } }
       return new Promise((resolve) => {
-        const settle = () => {
-          pending.splice(pending.indexOf(settle), 1)
+        // Keep the request identity with the pending entry. A test that drives two installs at once
+        // must be able to settle one of them and leave the other in flight; without the path (and the
+        // posted body) there is no way to tell them apart.
+        const entry = { path: target, method, body, settle: null }
+        entry.settle = () => {
+          const index = pending.indexOf(entry)
+          if (index >= 0) pending.splice(index, 1)
           resolve({ ok: result.status >= 200 && result.status < 300, status: result.status, json: async () => result.body })
         }
-        pending.push(settle)
+        pending.push(entry)
       })
     }
 
@@ -692,6 +717,16 @@ export async function runClientCancelTests(harness) {
           { total: 1, installed: 0, missing: 1, essentialMissing: 0 },
           extraSummary,
         ),
+      })
+
+    /** Two missing rows, for the checks that need two installs in flight at the same time. */
+    const twoItemInventory = () =>
+      Object.assign({}, INVENTORY, {
+        items: [
+          Object.assign({}, INVENTORY.items[0], { id: 'gcc', name: 'GCC' }),
+          Object.assign({}, INVENTORY.items[0], { id: 'node', name: 'Node.js' }),
+        ],
+        summary: { total: 2, installed: 0, missing: 2, essentialMissing: 0 },
       })
 
     await harness.check('a running job offers Cancel on its row, and no Delete', async () => {
@@ -1551,6 +1586,55 @@ export async function runClientCancelTests(harness) {
       if (buttonByText(tree, '讲解中…')) throw new Error('the in-flight label must not stick')
     })
 
+    await harness.check('two installs running at once each keep their own lock', async () => {
+      // The panel held a single busy id. When the first install returned it cleared that id, which
+      // unlocked the *other* row while its installer was still running — pressing it again would start
+      // a second installer for the same tool. A set of ids is the only shape that survives concurrency.
+      await boot(() => ({ status: 200, body: { ok: true, jobs: [] } }), {
+        job: { status: 'succeeded', itemId: 'other' },
+        inventory: twoItemInventory(),
+        postRoutes: { '/install': () => ({ status: 200, body: { ok: true } }) },
+      })
+
+      /** The visible text of one row (rows are the only elements carrying this class). */
+      const rowText = (marker) => {
+        const row = allNodes(tree).find(
+          (node) => node.props && node.props.className === 'dsh-de-row' && textOf(node).includes(marker),
+        )
+        if (!row) throw new Error(`no row for ${marker} (rows: ${visibleTextOf(tree).slice(0, 200)})`)
+        return textOf(row)
+      }
+      const installButton = (marker) => {
+        const row = allNodes(tree).find(
+          (node) => node.props && node.props.className === 'dsh-de-row' && textOf(node).includes(marker),
+        )
+        const button = row && allNodes(row).find((node) => node.type === 'button' && textOf(node).trim() === '一键补齐')
+        if (!button) {
+          throw new Error(
+            `${marker} should offer an install button (buttons: ${row ? buttonLabels(row).join(' / ') : 'no row'}; text: ${textOf(row || {}).slice(0, 160)})`,
+          )
+        }
+        return button
+      }
+
+      press(installButton('GCC'))
+      if (!rowText('GCC').includes('安装中…')) throw new Error('starting an install must lock its own row')
+
+      press(installButton('Node.js'))
+      // Starting the second install must not clear the first lock, and the second row locks too.
+      if (!rowText('GCC').includes('安装中…')) throw new Error('a second install unlocked the first row')
+      if (!rowText('Node.js').includes('安装中…')) throw new Error('the second row should lock as well')
+
+      // Finish the first install only. The second is still in flight and must stay locked.
+      await settleWhere((entry) => entry.path.endsWith('/install') && entry.body && entry.body.id === 'gcc')
+      await settleWhere((entry) => entry.path.endsWith('/jobs') && entry.method === 'GET')
+      drainRenders()
+      if (rowText('GCC').includes('安装中…')) throw new Error('the finished row should offer install again')
+      if (!rowText('Node.js').includes('安装中…')) {
+        throw new Error('the first install finishing must not unlock the second row')
+      }
+    })
+
     // ------------------------------------------------------------ project clause tab
     // Everything below was added after 1.2.0 and had no client-side coverage at all: the whole clause and
     // state surface was verified only by hand, and by host-side unit tests that cannot see the DOM.
@@ -1736,6 +1820,69 @@ export async function runClientCancelTests(harness) {
       if (cleared.length !== 1) throw new Error(`expected one clear call, got ${cleared.length}`)
       if (cleared[0].body.projectKey !== record.projectKey) {
         throw new Error(`the clear must name the project, got ${JSON.stringify(cleared[0].body)}`)
+      }
+    })
+
+    await harness.check('the clear confirmation is a real dialog, and Esc keeps the clause', async () => {
+      // It used to be a styled box: no role, no aria-modal, Esc did nothing, and it was positioned
+      // absolute against a tab root that is not a positioning context — so "covering the tab" was a hope.
+      await mountView('dev-env-handoff', clauseRoutes(clauseRecord()))
+      clickButton(tree, '清空条例')
+      await flush()
+
+      const dialog = allNodes(tree).find((node) => node.props && node.props.role === 'dialog')
+      if (!dialog) throw new Error('the confirmation must be a dialog, not a div that looks like one')
+      if (dialog.props['aria-modal'] !== 'true') throw new Error('aria-modal must mark everything behind it inert')
+      const titleId = dialog.props['aria-labelledby']
+      const title = allNodes(tree).find((node) => node.props && node.props.id === titleId)
+      if (!title || !textOf(title).includes('清空这份条例？')) {
+        throw new Error(`aria-labelledby must name the dialog title, got ${JSON.stringify(titleId)}`)
+      }
+
+      // The initial focus has to be the safe choice: focusing "确认清空" means one Enter deletes it.
+      const cancel = buttonByText(dialog, '不清空')
+      if (!cancel) throw new Error('the dialog must offer the way out')
+      if (cancel.props['data-autofocus'] !== '1') throw new Error('initial focus must land on 不清空, not on the destructive action')
+
+      // The body carries `**不能撤销**` markup; showing the asterisks instead of the emphasis is a lie
+      // about the formatting, and it hides the one part of the sentence that matters most.
+      if (textOf(dialog).includes('**')) throw new Error('markup must be rendered, not printed as asterisks')
+      if (!allNodes(dialog).some((node) => node.type === 'b' && textOf(node).includes('不能撤销'))) {
+        throw new Error('the irreversible part must actually be emphasised')
+      }
+
+      const keyDown = dialog.props.onKeyDown
+      if (typeof keyDown !== 'function') throw new Error('the dialog must handle Escape and Tab itself')
+      keyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+      await flush()
+      if (visibleTextOf(tree).includes('清空这份条例？')) throw new Error('Esc must close the dialog')
+      if (fetchCalls.some((call) => call.path.includes('/handoff/clear'))) {
+        throw new Error('Esc means keep it: nothing may be cleared')
+      }
+    })
+
+    await harness.check('the tag picker is the same real dialog', async () => {
+      // Same box, same missing semantics. The tags decide what the record is used for later, so
+      // "confirm" here writes to the project too — it deserves the same keyboard contract.
+      await mountView('dev-env-handoff', clauseRoutes(clauseRecord()))
+      clickButton(tree, '添加标签')
+      await flush()
+
+      const dialog = allNodes(tree).find((node) => node.props && node.props.role === 'dialog')
+      if (!dialog) throw new Error('the tag picker must be a dialog')
+      if (dialog.props['aria-modal'] !== 'true') throw new Error('aria-modal is missing on the tag dialog')
+      if (!buttonByText(dialog, '确认标签')) throw new Error('the tag dialog lost its confirm button')
+      const cancel = buttonByText(dialog, '暂时不打标签')
+      if (!cancel) throw new Error('the tag dialog must say what "cancel" means here, not borrow "先不装"')
+      if (cancel.props['data-autofocus'] !== '1') {
+        throw new Error('initial focus must land on the cancel button, not on 确认标签')
+      }
+
+      dialog.props.onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+      await flush()
+      if (visibleTextOf(tree).includes('给这份条例打标签')) throw new Error('Esc must close the tag dialog')
+      if (fetchCalls.some((call) => call.method === 'POST' && call.path.endsWith('/handoff'))) {
+        throw new Error('closing with Esc must not write any tags')
       }
     })
 

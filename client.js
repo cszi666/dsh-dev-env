@@ -139,6 +139,8 @@ window.__ModuleLoader__.load({
       tagAll: '全部打上（默认）',
       tagNone: '全部不打',
       tagConfirm: '确认标签',
+      // 标签弹层原来借用"先不装"——在这个框里说不通：这里没有装任何东西。
+      tagCancel: '暂时不打标签',
       handoffSent: '已交接',
       handoffNoJobs: '现在没有任务可以交接',
       handoffLoading: '正在读取会话…',
@@ -331,6 +333,7 @@ window.__ModuleLoader__.load({
       tagAll: 'Tag everything (default)',
       tagNone: 'Tag nothing',
       tagConfirm: 'Save tags',
+      tagCancel: 'Tag it later',
       handoffSent: 'Handed over',
       handoffNoJobs: 'There are no jobs to hand over right now',
       handoffLoading: 'Reading sessions…',
@@ -483,6 +486,10 @@ window.__ModuleLoader__.load({
 .dsh-de-dialog{width:100%;max-width:520px;max-height:80%;overflow:auto;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2);border-radius:10px;padding:16px 18px;box-shadow:0 12px 40px rgba(0,0,0,.35)}
 .dsh-de-dialog h2{margin:0 0 4px;font-size:14px;font-weight:600}
 .dsh-de-dialog .dsh-de-pickq{margin-bottom:10px}
+/* 面板是整块高度、根节点又是定位上下文，所以面板里的弹层用上面那个 absolute 就够。
+   对话页签不是定位上下文：同一个 absolute 会挂到某个不可预期的祖先上，盖住的也就不是这块界面。
+   模态该盖住的是整个窗口，所以这里用视口坐标。 */
+.dsh-de-overlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:20px;z-index:60}
 .dsh-de-chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .dsh-de-chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);border-radius:999px;padding:3px 10px;font-size:12px;color:var(--dsw-alias-label-secondary)}
 .dsh-de-chip b{color:var(--dsw-alias-label-primary);font-weight:600}
@@ -728,6 +735,84 @@ window.__ModuleLoader__.load({
         rest = rest.slice(next.index + next[0].length)
       }
       return nodes
+    }
+
+    /**
+     * 模态对话框。需要用户做决定的地方（会删内容的确认、要不要打标签）都用这一份，
+     * 而不是各自拼一个"看起来像弹窗"的盒子。
+     *
+     * 此前那两个盒子只有外观：没有 role/aria-modal，按 Esc 不关，焦点还能 Tab 到背后的页面去；
+     * 清空确认还用了 position:absolute，却挂在没有定位的页签根上，所以"盖住"的其实是别处。
+     * 一个东西不配叫模态，往往不是因为它长得不像，而是因为**键盘和读屏用户根本遇不到它**。
+     *
+     * 三件事必须成立：
+     * 1) 盖住视口（.dsh-de-overlay），点遮罩＝取消；
+     * 2) role=dialog + aria-modal + aria-labelledby + Esc 关闭 + Tab 在框内循环；
+     * 3) 初始焦点落在**安全的那一个**按钮上（调用方用 data-autofocus="1" 指定），
+     *    而不是落在"确认删除"上——键盘用户按一下 Enter 就把东西删了，那不叫确认。
+     */
+    function Modal(props) {
+      const dialogRef = React.useRef(null)
+      React.useEffect(() => {
+        const node = dialogRef.current
+        // 测试环境没有真实 DOM；没有节点就跳过，语义仍然由 role/aria 属性表达。
+        if (!node) return undefined
+        const target = node.querySelector('[data-autofocus="1"]') || node
+        if (target && typeof target.focus === 'function') target.focus()
+        return undefined
+      }, [])
+      const onKeyDown = (event) => {
+        if (!event) return
+        if (event.key === 'Escape') {
+          if (event.preventDefault) event.preventDefault()
+          // 宿主也可能在 document 上听 Esc（比如关闭对话页）。这个 Esc 属于对话框，
+          // 不拦下来就会一次关掉两层——用户以为自己只取消了确认，结果页签也没了。
+          if (event.stopPropagation) event.stopPropagation()
+          props.onCancel()
+          return
+        }
+        if (event.key !== 'Tab') return
+        const node = event.currentTarget
+        if (!node || typeof node.querySelectorAll !== 'function') return
+        const focusable = Array.prototype.slice.call(
+          node.querySelectorAll('button, input, [tabindex]:not([tabindex="-1"])'),
+        )
+        if (!focusable.length) return
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        const active = typeof document !== 'undefined' ? document.activeElement : null
+        if (event.shiftKey && active === first) {
+          if (event.preventDefault) event.preventDefault()
+          last.focus()
+        } else if (!event.shiftKey && active === last) {
+          if (event.preventDefault) event.preventDefault()
+          first.focus()
+        }
+      }
+      return h(
+        'div',
+        {
+          className: 'dsh-de-overlay',
+          onClick: (event) => {
+            // 点遮罩＝取消。模态里没有"点外面=确认"的道理，尤其这里确认的是破坏性动作。
+            if (event && event.target === event.currentTarget) props.onCancel()
+          },
+        },
+        h(
+          'div',
+          {
+            className: 'dsh-de-dialog',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-labelledby': props.titleId,
+            tabIndex: -1,
+            ref: dialogRef,
+            onKeyDown,
+          },
+          h('h2', { id: props.titleId }, props.title),
+          props.children,
+        ),
+      )
     }
 
     // ------------------------------------------------------------ session handover
@@ -1089,47 +1174,48 @@ window.__ModuleLoader__.load({
         // 交给用户而不是插件替他决定。
         tagChoice
           ? h(
-              'div',
-              { className: 'dsh-de-modal' },
+              Modal,
+              {
+                titleId: 'dsh-de-tagpick-title',
+                title: t('tagPick'),
+                // Esc、点遮罩和「取消」是同一件事：把这个选择放下，标签不发生任何变化。
+                onCancel: () => setTagChoice(null),
+              },
+              h('div', { className: 'dsh-de-pickq' }, t('tagPickHint')),
               h(
                 'div',
-                { className: 'dsh-de-dialog' },
-                h('h2', null, t('tagPick')),
-                h('div', { className: 'dsh-de-pickq' }, t('tagPickHint')),
+                { className: 'dsh-de-pick' },
                 h(
-                  'div',
-                  { className: 'dsh-de-pick' },
-                  h(
-                    'button',
-                    { className: 'dsh-de-btn', onClick: () => setTagChoice({ open: true, picked: TAG_CHOICES.map((row) => row.key) }) },
-                    t('tagAll'),
-                  ),
-                  h('button', { className: 'dsh-de-btn', onClick: () => setTagChoice({ open: true, picked: [] }) }, t('tagNone')),
+                  'button',
+                  { className: 'dsh-de-btn', onClick: () => setTagChoice({ open: true, picked: TAG_CHOICES.map((row) => row.key) }) },
+                  t('tagAll'),
                 ),
-                TAG_CHOICES.map((choice) =>
-                  h(
-                    'label',
-                    { className: 'dsh-de-setlabel', key: choice.key },
-                    h('input', {
-                      type: 'checkbox',
-                      checked: tagChoice.picked.includes(choice.key),
-                      onChange: (event) =>
-                        setTagChoice((current) => ({
-                          open: true,
-                          picked: event.target.checked
-                            ? current.picked.concat(choice.key)
-                            : current.picked.filter((row) => row !== choice.key),
-                        })),
-                    }),
-                    h('span', null, `${choice.label()}  ·  ${choice.key}`),
-                  ),
-                ),
+                h('button', { className: 'dsh-de-btn', onClick: () => setTagChoice({ open: true, picked: [] }) }, t('tagNone')),
+              ),
+              TAG_CHOICES.map((choice) =>
                 h(
-                  'div',
-                  { className: 'dsh-de-pick' },
-                  h('button', { className: 'dsh-de-btn', onClick: saveTags }, t('tagConfirm')),
-                  h('button', { className: 'dsh-de-btn', onClick: () => setTagChoice(null) }, t('pickSourceCancel')),
+                  'label',
+                  { className: 'dsh-de-setlabel', key: choice.key },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: tagChoice.picked.includes(choice.key),
+                    onChange: (event) =>
+                      setTagChoice((current) => ({
+                        open: true,
+                        picked: event.target.checked
+                          ? current.picked.concat(choice.key)
+                          : current.picked.filter((row) => row !== choice.key),
+                      })),
+                  }),
+                  h('span', null, `${choice.label()}  ·  ${choice.key}`),
                 ),
+              ),
+              h(
+                'div',
+                { className: 'dsh-de-pick' },
+                h('button', { className: 'dsh-de-btn', onClick: saveTags }, t('tagConfirm')),
+                // 初始焦点给「取消」：这个框里唯一会落盘的按钮不该是键盘用户按 Enter 的第一个目标。
+                h('button', { className: 'dsh-de-btn', onClick: () => setTagChoice(null), 'data-autofocus': '1' }, t('tagCancel')),
               ),
             )
           : null,
@@ -1137,18 +1223,24 @@ window.__ModuleLoader__.load({
         // 表现不一致。文案里写清**保留什么**（项目身份与标签），因为"清空"最容易让人担心这一层。
         confirmClear
           ? h(
-              'div',
-              { className: 'dsh-de-modal' },
+              Modal,
+              {
+                titleId: 'dsh-de-clearconfirm-title',
+                title: t('clearConfirmTitle'),
+                // Esc 和点遮罩都算「不清空」：这是这个对话框里唯一安全的默认结果。
+                onCancel: () => setConfirmClear(false),
+              },
+              // 正文里的 `**不能撤销**` 要渲染成粗体，而不是把两个星号原样给用户看。
+              h('div', { className: 'dsh-de-pickq' }, rich(t('clearConfirmBody'))),
               h(
                 'div',
-                { className: 'dsh-de-dialog' },
-                h('h2', null, t('clearConfirmTitle')),
-                h('div', { className: 'dsh-de-pickq' }, t('clearConfirmBody')),
+                { className: 'dsh-de-pick' },
+                h('button', { className: 'dsh-de-btn danger', onClick: clearClause }, t('clearConfirmGo')),
+                // 初始焦点必须落在「不清空」上：确认键就在旁边，键盘用户不该一按 Enter 就清空。
                 h(
-                  'div',
-                  { className: 'dsh-de-pick' },
-                  h('button', { className: 'dsh-de-btn danger', onClick: clearClause }, t('clearConfirmGo')),
-                  h('button', { className: 'dsh-de-btn', onClick: () => setConfirmClear(false) }, t('clearConfirmCancel')),
+                  'button',
+                  { className: 'dsh-de-btn', onClick: () => setConfirmClear(false), 'data-autofocus': '1' },
+                  t('clearConfirmCancel'),
                 ),
               ),
             )
@@ -1966,8 +2058,13 @@ window.__ModuleLoader__.load({
         setPanelError(value)
       }
       const [loading, setLoading] = React.useState(true)
-      const [busy, setBusy] = React.useState(null)
-      // 「让 DSH 讲解」不是安装：借用 busy 会让同一行的安装按钮显示「安装中…」，而什么都没在装。
+      // 正在安装的条目 id 的**集合**，而不是一个 id：两行可以各装各的，那是两份互不相干的请求。
+      // 单值会让"这一行装完了"顺手解掉另一行的锁——那边其实还在装，按钮却已经变回「安装」，
+      // 再点一次就会为同一个工具起第二个安装器。
+      const [busyIds, setBusyIds] = React.useState([])
+      const beginBusy = (id) => setBusyIds((current) => (current.includes(id) ? current : current.concat(id)))
+      const endBusy = (id) => setBusyIds((current) => current.filter((row) => row !== id))
+      // 「让 DSH 讲解」不是安装：借用这套锁会让同一行的安装按钮显示「安装中…」，而什么都没在装。
       const [explaining, setExplaining] = React.useState(null)
       const [tab, setTab] = React.useState('missing')
       const [category, setCategory] = React.useState('')
@@ -2060,7 +2157,7 @@ window.__ModuleLoader__.load({
       }, [jobs])
 
       const install = async (item, mode, source) => {
-        setBusy(item.id)
+        beginBusy(item.id)
         try {
           const body = { id: item.id, mode: mode || 'auto' }
           // 只有用户/倒计时真的选了来源才带上它；不带就是 host 的默认来源。
@@ -2076,7 +2173,7 @@ window.__ModuleLoader__.load({
         } catch (err) {
           setError(String((err && err.message) || err))
         } finally {
-          setBusy(null)
+          endBusy(item.id)
         }
       }
 
@@ -2658,7 +2755,7 @@ window.__ModuleLoader__.load({
                 const pagePlan = (item.plans || []).find((plan) => plan.mode === 'page')
                 // 这条正在装？那整个安装期间都要禁用按钮，否则用户会重复点。
                 const runningJob = jobs.find((job) => job.itemId === item.id && job.status === 'running')
-                const isBusy = busy === item.id || Boolean(runningJob)
+                const isBusy = busyIds.includes(item.id) || Boolean(runningJob)
                 return h(
                   'div',
                   { key: item.id },
