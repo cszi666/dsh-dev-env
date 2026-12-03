@@ -1853,6 +1853,35 @@ export async function runClientCancelTests(harness) {
       if (taskLabel(tree, '不要了')) throw new Error('the discarded draft must not be shown as the task')
     })
 
+    await harness.check('the task grip is a button, and the arrow keys reorder without a mouse', async () => {
+      // The grip used to be a span with draggable on the row: pointer-only, so a keyboard user could
+      // never change priority — and priority is exactly what the order means.
+      await mountView('dev-env-handoff', clauseRoutes(clauseRecord()))
+      const grip = allNodes(tree).find((node) => node.props && node.props.className === 'dsh-de-taskgrip')
+      if (!grip) throw new Error('each task needs a grip')
+      if (grip.type !== 'button') throw new Error('the grip must be a focusable button, not a span')
+      if (!grip.props['aria-label']) throw new Error('the grip needs an accessible name')
+
+      grip.props.onKeyDown({ key: 'ArrowDown', preventDefault() {} })
+      await flush()
+      const posted = fetchCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/handoff'))
+      if (posted.length !== 1) throw new Error(`expected one reorder write, got ${posted.length}`)
+      const ids = posted[0].body.record.handoff.todo.map((row) => row.id)
+      if (ids.join(',') !== 't2,t1') throw new Error(`ArrowDown must move the first task down, got ${JSON.stringify(ids)}`)
+      if (!visibleTextOf(tree).includes('位置 2 / 2')) {
+        throw new Error(`the new position must be announced: ${visibleTextOf(tree).slice(-160)}`)
+      }
+    })
+
+    await harness.check('arrow-up on the first task changes nothing but still reports the position', async () => {
+      await mountView('dev-env-handoff', clauseRoutes(clauseRecord()))
+      const grip = allNodes(tree).find((node) => node.props && node.props.className === 'dsh-de-taskgrip')
+      grip.props.onKeyDown({ key: 'ArrowUp', preventDefault() {} })
+      await flush()
+      if (fetchCalls.some((call) => call.method === 'POST')) throw new Error('nothing moved, so nothing may be written')
+      if (!visibleTextOf(tree).includes('位置 1 / 2')) throw new Error('it should still say where the task is')
+    })
+
     /** Three tasks in three different groups: the shape that exposes the grouping bug. */
     const groupedRecord = () =>
       clauseRecord({

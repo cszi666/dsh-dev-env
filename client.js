@@ -180,7 +180,9 @@ window.__ModuleLoader__.load({
       taskAddPlaceholder: '新任务，回车添加',
       taskDelete: '删除这条',
       taskToggle: '完成 / 取消完成',
-      taskDragHint: '拖动调整顺序（顺序即优先级）',
+      taskDragHint: '拖动调整顺序（顺序即优先级）；聚焦后按上下方向键移动',
+      taskMoved: '已移动',
+      taskPosition: '位置',
       taskEditHint: '点文字可改名',
       clauseHint: '这是这个项目的条例：左边是已经/将要交出去的东西，右边是还要做的事。同一项目的任何对话看到的是同一份。',
       tagContinuation: '传承：接着往下做',
@@ -399,7 +401,9 @@ window.__ModuleLoader__.load({
       taskAddPlaceholder: 'New task, Enter to add',
       taskDelete: 'Delete this one',
       taskToggle: 'Done / not done',
-      taskDragHint: 'Drag to reorder (order is priority)',
+      taskDragHint: 'Drag to reorder (order is priority); press the arrow keys when focused',
+      taskMoved: 'Moved',
+      taskPosition: 'position',
       taskEditHint: 'Click the text to rename',
       clauseHint: 'The clause for this project: the left column is what is or will be handed over, the right is what is still to do. Every conversation in this project sees the same one.',
       tagContinuation: 'Continuation: keep going from here',
@@ -473,6 +477,8 @@ window.__ModuleLoader__.load({
      */
     const BASE_CSS = `
 .dsh-de-spacer{flex:1}
+/* 只给读屏的文本：视觉上不占位，但仍留在可访问树里（键盘移动的播报就用它）。 */
+.dsh-de-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 .dsh-de-btn{font:inherit;font-size:12px;appearance:none;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);border-radius:6px;padding:5px 10px;font-size:12px;line-height:16px;cursor:pointer;white-space:nowrap}
 .dsh-de-btn:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}
 .dsh-de-btn:disabled{opacity:.5;cursor:default}
@@ -484,7 +490,7 @@ window.__ModuleLoader__.load({
 .dsh-de-btn.danger{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary);background:transparent}
 .dsh-de-btn.danger:hover:not(:disabled){background:var(--dsw-alias-state-error-primary);color:#fff}
 /* 键盘焦点必须看得见。此前一条 :focus-visible 都没有，纯键盘用户按 Tab 时不知道自己在哪。 */
-.dsh-de-btn:focus-visible,.dsh-de-tab:focus-visible,.dsh-de-select:focus-visible,.dsh-de-dockbtn:focus-visible,.dsh-de-learn:focus-visible,.dsh-de-taskgrip:focus-visible,.dsh-de-statecheck input:focus-visible,.dsh-de-setlabel input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.dsh-de-btn:focus-visible,.dsh-de-tab:focus-visible,.dsh-de-select:focus-visible,.dsh-de-dockbtn:focus-visible,.dsh-de-learn:focus-visible,.dsh-de-taskgrip:focus-visible,.dsh-de-taskdel:focus-visible,.dsh-de-statecheck input:focus-visible,.dsh-de-setlabel input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
 /* 动效只用于"还在跑"和进度；关掉动效偏好时必须一起关掉，否则界面对前庭敏感的人仍在动。 */
 @media (prefers-reduced-motion: reduce){
 .dsh-de-root *,.dsh-de-handoff *,.dsh-de-state *,.dsh-de-settings *,.dsh-de-dock *{animation:none !important;transition:none !important}
@@ -1269,6 +1275,8 @@ window.__ModuleLoader__.load({
       const [over, setOver] = React.useState(null)
       const [draft, setDraft] = React.useState('')
       const [editing, setEditing] = React.useState(null)
+      // 键盘移动后的播报（aria-live）。指针用户看行换了位置，读屏用户只能听这句话。
+      const [moved, setMoved] = React.useState('')
       // 重命名的草稿留在本地。原来输入框直接绑在任务上、每个键都写一次：中文输入法的合成期
       // 就开始写盘，而回包又会把输入框覆盖成服务端那一版——打到一半的字会跳回旧值。
       const [editText, setEditText] = React.useState('')
@@ -1322,6 +1330,24 @@ window.__ModuleLoader__.load({
         commit(next)
       }
 
+      /**
+       * 键盘移动：抓住手按上下方向键，把这一项挪一格。
+       *
+       * 拖动排序原来只对指针可用——抓手是个不可聚焦的 span，键盘和读屏用户完全排不了序，
+       * 而这里的顺序就是优先级。移动后把新位置说出来，否则看不见的人不知道刚才那下成了没有。
+       */
+      const moveBy = (task, delta) => {
+        const index = tasks.findIndex((row) => row.id === task.id)
+        const target = index + delta
+        if (target < 0 || target >= tasks.length) {
+          // 到顶/到底也算一次移动尝试：读出当前位置，用户才知道为什么没动。
+          setMoved(`${t('taskMoved')} · ${t('taskPosition')} ${index + 1} / ${tasks.length}`)
+          return
+        }
+        move(task.id, tasks[target].id)
+        setMoved(`${t('taskMoved')} · ${t('taskPosition')} ${target + 1} / ${tasks.length}`)
+      }
+
       return h(
         'div',
         { className: 'dsh-de-tasks' },
@@ -1350,7 +1376,22 @@ window.__ModuleLoader__.load({
                     setOver(null)
                   },
                 },
-                h('span', { className: 'dsh-de-taskgrip', title: t('taskDragHint') }, '⋮⋮'),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-de-taskgrip',
+                    title: t('taskDragHint'),
+                    'aria-label': t('taskDragHint'),
+                    onKeyDown: (event) => {
+                      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+                        if (event.preventDefault) event.preventDefault()
+                        moveBy(task, event.key === 'ArrowUp' ? -1 : 1)
+                      }
+                    },
+                  },
+                  '⋮⋮',
+                ),
                 h('span', { className: 'dsh-de-taskno' }, String(index + 1)),
                 h('input', {
                   type: 'checkbox',
@@ -1391,6 +1432,8 @@ window.__ModuleLoader__.load({
               ),
             )
           : h('div', { className: 'dsh-de-msg' }, t('clauseRightEmpty')),
+        // 移动结果只说给读屏用户听：看得见的人已经看到行换了位置。
+        h('span', { className: 'dsh-de-sr', role: 'status', 'aria-live': 'polite' }, moved),
         h(
           'div',
           { className: 'dsh-de-taskadd' },
@@ -1849,13 +1892,17 @@ window.__ModuleLoader__.load({
 .dsh-de-task:hover{background:var(--dsw-alias-bg-layer-2)}
 .dsh-de-task.dragging{opacity:.5}
 .dsh-de-task.over{border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2)}
-.dsh-de-taskgrip{cursor:grab;color:var(--dsw-alias-label-secondary);opacity:.55;flex:none;letter-spacing:-2px}
+/* 抓手是**按钮**：它要能被 Tab 到、能按方向键移动。外观不变，键盘与读屏用户才够得着。 */
+.dsh-de-taskgrip{cursor:grab;color:var(--dsw-alias-label-secondary);opacity:.55;flex:none;letter-spacing:-2px;border:0;background:transparent;font:inherit;line-height:1;padding:2px 4px;min-width:20px;border-radius:4px}
+.dsh-de-taskgrip:hover{opacity:.9}
 .dsh-de-taskno{flex:none;min-width:14px;text-align:right;color:var(--dsw-alias-label-secondary);font-size:11px}
 .dsh-de-tasktext{flex:1;min-width:0;word-break:break-word;cursor:text}
 .dsh-de-tasktext.done{text-decoration:line-through;color:var(--dsw-alias-label-secondary)}
 .dsh-de-tasktag{flex:none;font-size:10px;padding:1px 5px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dsh-de-taskdel{flex:none;border:0;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;font-size:14px;line-height:1;padding:0 3px}
-.dsh-de-taskdel:hover{color:var(--dsw-alias-brand-primary)}
+/* 删除是行内唯一的破坏性动作：命中区给到 24px（原来只有字那么宽，很容易点空），
+   悬停用错误色而不是品牌色——"点下去会删掉"这件事不该看起来像普通链接。 */
+.dsh-de-taskdel{flex:none;border:0;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;font-size:14px;line-height:1;padding:2px 6px;min-width:24px;min-height:24px;border-radius:4px}
+.dsh-de-taskdel:hover{color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-bg-layer-2)}
 .dsh-de-taskedit{flex:1;min-width:0;font:inherit;font-size:12px;padding:2px 5px;border-radius:4px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}
 .dsh-de-taskadd{display:flex;gap:6px;margin-top:6px}
 `
