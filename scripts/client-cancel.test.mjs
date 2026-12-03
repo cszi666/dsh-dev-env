@@ -1547,6 +1547,71 @@ export async function runClientCancelTests(harness) {
       }
     })
 
+    await harness.check('saving settings locks the button, and a failed save falls back to the stored values', async () => {
+      // A save is an in-flight action: without a saving state the user can click twice, and a failed
+      // write used to leave the locally edited value on screen as if it had taken effect.
+      await bootSettings([], 'current')
+      const select = () => allNodes(tree).find((node) => node.type === 'select')
+      select().props.onChange({ target: { value: 'fork' } })
+      drainRenders()
+      if (select().props.value !== 'fork') throw new Error('the picker should show the local edit')
+
+      // The server refuses the write; the re-read still reports the value that is actually stored.
+      mock = ({ method }) =>
+        String(method).toUpperCase() === 'POST'
+          ? { status: 500, body: { ok: false, error: '配置文件只读' } }
+          : { status: 200, body: { ok: true, settings: settingsPayload([], 'current') } }
+
+      clickButton(tree, '保存设置')
+      const saving = buttonByText(tree, '保存中…')
+      if (!saving) throw new Error(`the save button must say it is saving (buttons: ${buttonLabels(tree).join(' / ')})`)
+      if (saving.props.disabled !== true) throw new Error('the save button must be disabled while the request is in flight')
+
+      await flush()
+      if (!visibleTextOf(tree).includes('配置文件只读')) throw new Error('the failure reason should be shown')
+      if (visibleTextOf(tree).includes('已保存')) throw new Error('a failed save must not claim success')
+      if (select().props.value !== 'current') {
+        throw new Error(`the page must return to the stored value, got ${JSON.stringify(select().props.value)}`)
+      }
+      const retry = buttonByText(tree, '保存设置')
+      if (!retry || retry.props.disabled === true) throw new Error('the user must be able to try saving again')
+    })
+
+    await harness.check('when the stored values cannot be re-read, the page keeps saying 未保存', async () => {
+      // Falling back is not the same as succeeding: if the re-read fails too, the only honest thing is
+      // to keep the local values but keep saying they were never written.
+      await bootSettings([], 'current')
+      const select = () => allNodes(tree).find((node) => node.type === 'select')
+      select().props.onChange({ target: { value: 'fork' } })
+      drainRenders()
+
+      mock = () => ({ status: 500, body: { ok: false, error: '配置文件只读' } })
+      clickButton(tree, '保存设置')
+      await flush()
+      const text = visibleTextOf(tree)
+      if (!text.includes('未保存')) throw new Error(`the page must keep saying the value is not saved: ${text.slice(0, 200)}`)
+      if (select().props.value !== 'fork') throw new Error('with no re-read, the local value is what the page has')
+    })
+
+    await harness.check('a successful save says so and unlocks the button', async () => {
+      await bootSettings([], 'current')
+      const select = () => allNodes(tree).find((node) => node.type === 'select')
+      select().props.onChange({ target: { value: 'fork' } })
+      drainRenders()
+      mock = ({ method }) =>
+        String(method).toUpperCase() === 'POST'
+          ? { status: 200, body: { ok: true, settings: settingsPayload([], 'fork') } }
+          : { status: 200, body: { ok: true, settings: settingsPayload([], 'current') } }
+
+      clickButton(tree, '保存设置')
+      await flush()
+      const text = visibleTextOf(tree)
+      if (!text.includes('已保存')) throw new Error('a successful save must say it succeeded')
+      if (text.includes('未保存')) throw new Error('a saved value must not still read as unsaved')
+      const again = buttonByText(tree, '保存设置')
+      if (!again || again.props.disabled === true) throw new Error('the button must unlock after saving')
+    })
+
     await harness.check('a failed install says it was the install, not the scan', async () => {
       // Every failure used to be labelled "扫描失败", so an install that winget refused sent the user to
       // look at the scan — which had just succeeded. The label has to name what actually failed.

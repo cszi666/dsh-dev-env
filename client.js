@@ -192,6 +192,8 @@ window.__ModuleLoader__.load({
       settingsIntro: '这些是默认行为。每一项都写明它会改变什么；改动保存后立即生效，不需要重启。',
       settingsSave: '保存设置',
       settingsSaved: '已保存',
+      settingsSaving: '保存中…',
+      settingsUnsaved: '未保存',
       settingsUnavailable: '这台机器上不可用：',
       manualTitle: 'Dev Env 说明书',
       methodFork: '用子智能体总结（不占用本对话上下文，需要 DSH 暴露启动入口）',
@@ -403,6 +405,8 @@ window.__ModuleLoader__.load({
       settingsIntro: 'These are defaults. Each one says what it changes; saving takes effect immediately, with no restart.',
       settingsSave: 'Save settings',
       settingsSaved: 'Saved',
+      settingsSaving: 'Saving…',
+      settingsUnsaved: 'Not saved',
       settingsUnavailable: 'Unavailable on this machine: ',
       manualTitle: 'Dev Env manual',
       methodFork: 'Summarise with a subagent (costs no main context, needs DSH to expose a starter)',
@@ -1835,6 +1839,11 @@ window.__ModuleLoader__.load({
       const [view, setView] = React.useState(null)
       const [error, setError] = React.useState(null)
       const [saved, setSaved] = React.useState(false)
+      // 保存是**在途动作**：没有这个状态，用户能连点保存，也能在请求还没回来时就以为存上了。
+      const [saving, setSaving] = React.useState(false)
+      // 本地改过但还没写进去。保存失败时它必须挂着——页面上继续显示一份没生效的值，就是让用户
+      // 按一个"已经改了"的前提去做后面的事。
+      const [unsaved, setUnsaved] = React.useState(false)
 
       React.useEffect(() => {
         let alive = true
@@ -1856,12 +1865,15 @@ window.__ModuleLoader__.load({
 
       const set = (key, value) => {
         setSaved(false)
+        setUnsaved(true)
         setView((current) =>
           Object.assign({}, current, { values: Object.assign({}, current.values, { [key]: value }) }),
         )
       }
 
       const save = async () => {
+        setSaving(true)
+        setError(null)
         try {
           const payload = await api('/settings', {
             method: 'POST',
@@ -1872,9 +1884,21 @@ window.__ModuleLoader__.load({
           // 否则用户会以为自己的值被接受了。
           setView(payload.settings)
           setSaved(true)
-          setError(null)
+          setUnsaved(false)
         } catch (err) {
+          setSaved(false)
           setError(String((err && err.message) || err))
+          // 失败后回读服务端真值：继续显示本地改过、但根本没写进去的值，等于把"想改的"当成"生效的"。
+          // 读不回来就保留本地值，但「未保存」会一直挂着，不让界面假装它成了。
+          try {
+            const fresh = await api(`/settings?lang=${currentLang}`)
+            setView(fresh.settings)
+            setUnsaved(false)
+          } catch {
+            setUnsaved(true)
+          }
+        } finally {
+          setSaving(false)
         }
       }
 
@@ -1886,12 +1910,22 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'dsh-de-sethead' },
           h('h2', null, t('settingsTitle')),
-          saved ? h('span', { className: 'dsh-de-ok' }, t('settingsSaved')) : null,
+          // 保存结果不是装饰：在途时显示「保存中…」，失败且没读回真值时显示「未保存」。
+          // aria-live 让读屏用户也听得到这三态，而不是只有看得见的人知道刚才那一下成没成。
+          h(
+            'span',
+            { className: `dsh-de-setstate${saved ? ' ok' : unsaved ? ' bad' : ''}`, 'aria-live': 'polite' },
+            saving ? t('settingsSaving') : saved ? t('settingsSaved') : unsaved ? t('settingsUnsaved') : '',
+          ),
           h('span', { className: 'dsh-de-spacer' }),
-          h('button', { className: 'dsh-de-btn', onClick: save }, t('settingsSave')),
+          h(
+            'button',
+            { className: 'dsh-de-btn', disabled: saving, onClick: save },
+            saving ? t('settingsSaving') : t('settingsSave'),
+          ),
         ),
         h('div', { className: 'dsh-de-pickq' }, t('settingsIntro')),
-        error ? h('div', { className: 'dsh-de-err' }, error) : null,
+        error ? h('div', { className: 'dsh-de-err', role: 'alert' }, error) : null,
         view.groups.map((group) =>
           h(
             'div',
@@ -2041,6 +2075,9 @@ window.__ModuleLoader__.load({
 .dsh-de-settings{padding:16px 18px;font-size:13px;color:var(--dsw-alias-label-primary);overflow:auto;height:100%;box-sizing:border-box}
 .dsh-de-sethead{display:flex;align-items:center;gap:8px;margin-bottom:4px}
 .dsh-de-sethead h2{margin:0;font-size:14px;font-weight:600}
+.dsh-de-setstate{font-size:11px;color:var(--dsw-alias-label-secondary)}
+.dsh-de-setstate.ok{color:var(--dsw-alias-state-success-primary)}
+.dsh-de-setstate.bad{color:var(--dsw-alias-state-warn-primary)}
 .dsh-de-setrow{padding:8px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;margin-bottom:6px;background:var(--dsw-alias-bg-layer-1)}
 `
 
