@@ -2043,6 +2043,36 @@ check('package.json is publishable', () => {
   assert(existsSync(path.join(ROOT, 'LICENSE')), 'LICENSE file is missing')
 })
 
+check('the packaged icon is the same drawing as the inline sidebar icon', () => {
+  // The host loads package.json's `icon` as an <img>, so it cannot share code with DevEnvIcon. The two
+  // had drifted anyway: a slightly different rectangle and the handrail at a different height. They are
+  // one drawing on one 16-unit grid; only the rendered size differs (32px vs the sidebar's 16px).
+  const svg = readFileSync(path.join(ROOT, 'icon.svg'), 'utf8')
+  const client = readFileSync(path.join(ROOT, 'client.js'), 'utf8')
+  const start = client.indexOf('function DevEnvIcon')
+  assert(start >= 0, 'client.js no longer defines DevEnvIcon')
+  const inline = client.slice(start, client.indexOf('\n    }', start))
+  for (const piece of ['1.7', '2.6', '12.6', '10.8', 'M4.8 6.3 7 8 4.8 9.7', 'M8.6 9.9h2.8', 'strokeWidth: 1.4']) {
+    assert(inline.includes(piece), `DevEnvIcon no longer carries ${piece} — update the packaged icon with it`)
+  }
+  assert(svg.includes('viewBox="0 0 16 16"'), 'icon.svg must use the inline icon grid')
+  for (const piece of [
+    'x="1.7"',
+    'y="2.6"',
+    'width="12.6"',
+    'height="10.8"',
+    'rx="2"',
+    'd="M4.8 6.3 7 8 4.8 9.7"',
+    'd="M8.6 9.9h2.8"',
+    'stroke-width="1.4"',
+  ]) {
+    assert(svg.includes(piece), `icon.svg drifted from DevEnvIcon: missing ${piece}`)
+  }
+  // An <img> has no `color` to inherit, so the file brings its own — and swaps it under a dark system
+  // theme, or the icon is invisible on a dark plugin card.
+  assert(/prefers-color-scheme:\s*dark/.test(svg), 'icon.svg must adapt its colour to the dark theme')
+})
+
 check('the version is valid semver and every place that records it agrees', () => {
   // npm uses semver: `npm publish` refuses a four-part version such as 1.0.0.0 with
   // "Invalid version". Catching it here means a release fails in CI, not at publish time.

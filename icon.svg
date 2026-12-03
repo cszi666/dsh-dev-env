@@ -1,5 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
-  <rect x="3" y="5" width="26" height="22" rx="4" fill="none" stroke="currentColor" stroke-width="2.4"/>
-  <path d="M9.5 12.5 14 16l-4.5 3.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M17 19h6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="32" height="32" fill="none" class="dsh-de-icon">
+  <!-- 与客户端内联的 DevEnvIcon 是同一张图：同一个 16 格网格、同一组坐标，只差渲染尺寸。
+       作为 <img> 加载时 currentColor 没有可继承的来源，所以这里自带颜色，并按系统深色偏好换色——
+       否则深色卡片上就是一个看不见的图标。 -->
+  <style>.dsh-de-icon{color:#1f2328}@media (prefers-color-scheme:dark){.dsh-de-icon{color:#e6edf3}}</style>
+  <rect x="1.7" y="2.6" width="12.6" height="10.8" rx="2" stroke="currentColor" stroke-width="1.4"/>
+  <path d="M4.8 6.3 7 8 4.8 9.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8.6 9.9h2.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
 </svg>
