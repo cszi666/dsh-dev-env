@@ -1612,6 +1612,45 @@ export async function runClientCancelTests(harness) {
       if (!again || again.props.disabled === true) throw new Error('the button must unlock after saving')
     })
 
+    await harness.check('a filtered-empty list does not claim the environment is complete', async () => {
+      // "Nothing to install — the environment is complete" is a conclusion. With a category filter on
+      // and no rows in it, that conclusion is about the environment while the list is about the filter.
+      const inventory = Object.assign({}, INVENTORY, {
+        categories: [
+          { id: 'language', name: '语言运行时', nameEn: 'Language runtimes' },
+          { id: 'database', name: '数据库', nameEn: 'Databases' },
+        ],
+        items: [INVENTORY.items[0]],
+        summary: { total: 1, installed: 0, missing: 1, essentialMissing: 0 },
+      })
+      await boot(() => ({ status: 200, body: { ok: true, jobs: [] } }), {
+        job: { status: 'succeeded', itemId: 'other' },
+        inventory,
+      })
+      const select = allNodes(tree).find((node) => node.type === 'select')
+      if (!select) throw new Error('the category filter should render')
+      select.props.onChange({ target: { value: 'database' } })
+      drainRenders()
+      const text = visibleTextOf(tree)
+      if (text.includes('环境完整')) throw new Error(`a filter must not conclude the whole environment: ${text.slice(0, 200)}`)
+      if (!text.includes('当前筛选下没有需要显示的项')) throw new Error('an empty filter should name the filter')
+    })
+
+    await harness.check('an unreadable roots list is not reported as empty', async () => {
+      // "No folders added yet" is a statement about the stored list. When the read failed, the honest
+      // word is "unknown" — otherwise the user goes and adds a folder that is already there.
+      await boot(() => ({ status: 200, body: { ok: true, jobs: [] } }), {
+        job: { status: 'succeeded', itemId: 'other' },
+        getRoutes: { '/roots': () => ({ status: 500, body: { ok: false, error: '读不到' } }) },
+      })
+      const text = visibleTextOf(tree)
+      if (text.includes('还没有添加任何目录')) throw new Error('an unreadable list must not claim there are none')
+      if (!text.includes('无法确认')) throw new Error(`it should say the list could not be read: ${text.slice(0, 240)}`)
+      // And the page offers one way to rescan, not two buttons that do the same thing.
+      const rescans = allNodes(tree).filter((node) => node.type === 'button' && textOf(node).includes('重新扫描'))
+      if (rescans.length !== 1) throw new Error(`expected one rescan entry, got ${rescans.length}`)
+    })
+
     await harness.check('a failed install says it was the install, not the scan', async () => {
       // Every failure used to be labelled "扫描失败", so an install that winget refused sent the user to
       // look at the scan — which had just succeeded. The label has to name what actually failed.

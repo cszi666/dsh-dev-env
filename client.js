@@ -92,6 +92,8 @@ window.__ModuleLoader__.load({
       rootsTitle: '额外根目录',
       rootsHint: '有些工具是解压在自己文件夹里的，注册表和 PATH 都找不到。选一次，之后每次扫描都会搜这里。',
       rootsEmpty: '还没有添加任何目录。',
+      rootsUnknown: '读取额外根目录失败，无法确认现在在搜哪些目录。',
+      emptyFiltered: '当前筛选下没有需要显示的项。',
       rootsFromEnv: '来自环境变量',
       rootsFromPick: '手动添加',
       rootsRemove: '移除',
@@ -290,6 +292,8 @@ window.__ModuleLoader__.load({
       rootsTitle: 'Extra folders',
       rootsHint: 'Some tools are unzipped into a folder of your own, where the registry and PATH cannot find them. Pick one once and every later scan searches it.',
       rootsEmpty: 'No folders added yet.',
+      rootsUnknown: 'Could not read the extra folders, so what is being searched is unknown.',
+      emptyFiltered: 'Nothing matches the current filter.',
       rootsFromEnv: 'from the environment variable',
       rootsFromPick: 'added by hand',
       rootsRemove: 'Remove',
@@ -2228,6 +2232,9 @@ window.__ModuleLoader__.load({
       // 这期间按钮必须自己锁住，否则用户会连点，而第二次请求只会拿到「任务已经结束」。
       const [cancelling, setCancelling] = React.useState(null)
       const [roots, setRoots] = React.useState([])
+      // 额外根目录是否**真的读到过**。没读到过时不能显示"还没有添加任何目录"——
+      // 那是把"不知道"说成"没有"，用户会去加一个其实已经存在的目录。
+      const [rootsRead, setRootsRead] = React.useState(false)
       // 正在等目录选择器的条目 id。打开系统对话框期间按钮要锁住，否则会开出第二个对话框。
       const [picking, setPicking] = React.useState(null)
       // 选完之后每个条目各自的结果：认出来了 / 缺什么。放在行下面，而不是顶部那一条全局错误里，
@@ -2259,7 +2266,10 @@ window.__ModuleLoader__.load({
             api('/roots').catch(() => null),
           ])
           setData(payload)
-          if (rootsPayload) setRoots(rootsPayload.roots || [])
+          if (rootsPayload) {
+            setRoots(rootsPayload.roots || [])
+            setRootsRead(true)
+          }
           setPanelError(null)
         } catch (err) {
           setScanError(String((err && err.message) || err))
@@ -2493,6 +2503,7 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ dir, id: item.id }),
           })
           setRoots(payload.roots || [])
+          setRootsRead(true)
           const verdict = payload.verdict
           setPickResult({
             itemId: item.id,
@@ -2517,6 +2528,7 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ dir }),
           })
           setRoots(payload.roots || [])
+          setRootsRead(true)
           setPickResult(null)
           // 移除会改变"某些条目还算不算已安装"，所以要重扫。
           await load(true)
@@ -2856,15 +2868,13 @@ window.__ModuleLoader__.load({
                     h('option', { key: group.id, value: group.id }, categoryLabel(group)),
                   ),
                 ),
-                h('div', { className: 'dsh-de-spacer' }),
-                h(
-                  'button',
-                  { className: 'dsh-de-btn ghost', onClick: () => load(true), disabled: loading },
-                  `↻ ${t('rescan')}`,
-                ),
               )
             : null,
-          data && !groups.length && !panelError ? h('div', { className: 'dsh-de-empty' }, t('empty')) : null,
+          // 「没有需要补齐的项」是一个结论，只有在**确实扫过、且没被筛选**时才成立。
+          // 按分类筛出一个空列表时说"环境完整"是假的正向结论。
+          data && !groups.length && !panelError
+            ? h('div', { className: 'dsh-de-empty' }, category ? t('emptyFiltered') : t('empty'))
+            : null,
           // 额外根目录区块：列出现在实际在搜的目录，手动添加的那条可以单独撤销。
           // 来自环境变量的一条**没有**移除按钮——面板删不掉它，给一个按了没反应的按钮不如说清楚。
           h(
@@ -2893,7 +2903,12 @@ window.__ModuleLoader__.load({
                       : null,
                   ),
                 )
-              : h('div', { className: 'dsh-de-msg' }, t('rootsEmpty')),
+              : h(
+                  'div',
+                  { className: 'dsh-de-msg' },
+                  // 三种"空"不是一回事：还在读 / 读到了但确实没有 / 读失败所以不知道。
+                  !data && loading ? t('loading') : rootsRead ? t('rootsEmpty') : t('rootsUnknown'),
+                ),
           ),
           groups.map((group) =>
             h(
