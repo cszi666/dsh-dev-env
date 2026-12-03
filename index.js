@@ -20,7 +20,7 @@ import { CATALOG, CATEGORIES } from './catalog.js'
 import { expandEnv, expandGlob, safeRead, rootsFile, envRoots, configuredRoots, mentionsRoots, parentDirStartingPoint } from './paths.js'
 import { loadRoots, saveRoots, addRoot, removeRoot, normaliseDir, describeProbeHint, explainVerdict } from './roots.js'
 import { startDownload, resolveDownload, formatBytes, loadHistory, saveHistory, recordSpeed, inspectPending } from './downloads.js'
-import { normaliseRecord, emptyRecord, isHandoffEmpty, loadRecords, saveRecords, handoffPrompt, clausePrompt, projectKeyOf, deEscapePath, normaliseTask, normaliseTasks, clampText, parseSummary, recordFromSummary } from './handoff.js'
+import { normaliseRecord, emptyRecord, isHandoffEmpty, loadRecords, saveRecords, handoffPrompt, clausePrompt, projectKeyOf, deEscapePath, normaliseTask, normaliseTasks, clampText, parseSummary, parseCompactionCheckpoint, recordFromSummary } from './handoff.js'
 import { loadSettings, saveSettings, settingsView } from './settings.js'
 import { manualText, manualView } from './manual.js'
 import { assessPressure, renderAssessment, SYMPTOMS, PRESSURE_BANDS } from './state.js'
@@ -1021,6 +1021,145 @@ async function askDsh({ res, scope, ctx, text, requestId, summary, sessionId, ex
 }
 
 /**
+ * `fork` 一键填充：让一个**继承本对话上下文**的子智能体写出条例，宿主负责解析与落盘。
+ *
+ * 这条路的全部价值是"不占用主对话的上下文"；所以它必须拿到子智能体返回的**文本**，而不是让
+ * 子智能体自己调工具写——那会把"写没写成"变成两个写入者之间的猜测。提示词里的 `expectText`
+ * 就是这条约束。
+ */
+async function runForkFill({ res, ctx, sessionId, lang, capability }) {
+  const agents = getService(ctx, 'agents')
+  const subagents = getService(ctx, 'subagents')
+  if (!subagents) {
+    return sendJson(res, 503, { ok: false, error: '当前环境没有 subagents 服务，无法用子智能体总结。可以改用「用当前对话总结」。' })
+  }
+  const parent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : undefined
+  if (!parent) {
+    // 没有活着的 agent 就没有"父"可继承。如实说明，而不是换一条路悄悄做别的事。
+    return sendJson(res, 400, {
+      ok: false,
+      error: '这个对话当前没有活着的 agent，子智能体无法继承它的上下文。可以先用"用当前对话总结"。',
+    })
+  }
+  const provider = (capability.subagentProviders || []).find(
+    (row) => row.inheritsParentContext && row.canRun !== false,
+  )
+  if (!provider) {
+    return sendJson(res, 503, {
+      ok: false,
+      error: '没有"继承父对话上下文"的子智能体 provider，无法用子智能体总结。可以改用"用当前对话总结"。',
+    })
+  }
+
+  const abort = new AbortController()
+  let run = null
+  try {
+    run = await startForkRun({
+      subagents,
+      provider: provider.name,
+      parent,
+      prompt: handoffFillPrompt(lang, { expectText: true }),
+      label: 'dev-env 条例填充',
+      signal: abort.signal,
+    })
+    const result = await run.result
+    const stopReason = result && result.stopReason
+    if (stopReason && stopReason !== 'completed') {
+      // 结束原因要带出来：aborted / max-tokens / error 是三种不同的失败，猜一个更好听的说法就是不诚实。
+      const diagnostic = result && result.diagnostic ? `：${result.diagnostic}` : ''
+      return sendJson(res, 502, {
+        ok: false,
+        error: `子智能体没有正常结束（${stopReason}）${diagnostic}。可以重试，或改用「用当前对话总结」。`,
+      })
+    }
+    const text = textOfBlocks(result && result.output)
+    const parsed = parseSummary(text)
+    if (!parsed) {
+      // 把子智能体到底说了什么带出来。只说"没有产出可解析的摘要"会让人无从判断是它没写、
+      // 还是写了格式不对——而这正是排查要分清的两件事。
+      const head = text.replace(/\s+/g, ' ').slice(0, 300)
+      return sendJson(res, 502, {
+        ok: false,
+        error: `子智能体返回的内容解析不出五节结构。它说的是："${head || '(空)'}"。可以重试，或改用「用当前对话总结」。`,
+        raw: text.slice(0, 500),
+      })
+    }
+    const saved = await writeParsedClause(ctx, sessionId, parsed)
+    if (saved.error) return sendJson(res, 500, { ok: false, error: saved.error })
+    return sendJson(res, 200, {
+      ok: true,
+      via: 'fork',
+      project: saved.project,
+      record: saved.record,
+      summary: '已由子智能体写条例',
+    })
+  } catch (error) {
+    return sendJson(res, 500, { ok: false, error: `子智能体失败：${String((error && error.message) || error)}` })
+  } finally {
+    // 运行结束就释放，避免子智能体常驻。
+    if (run && typeof run.dispose === 'function') await run.dispose().catch(() => {})
+  }
+}
+
+/**
+ * `compact` 一键填充：用 DSH 的压缩服务把这对话压成一份 checkpoint，再把 checkpoint 解析成条例。
+ *
+ * 代价要说清楚：它会**就地改写这段对话的历史**，而且 DSH 固定要求用英文写 checkpoint——
+ * 所以这条路的条例可能是英文。这两点都写进返回的 `note`，界面必须显示。
+ */
+async function runCompactFill({ res, ctx, sessionId, lang }) {
+  const agents = getService(ctx, 'agents')
+  const parent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : undefined
+  if (!parent) {
+    return sendJson(res, 400, { ok: false, error: '这个对话当前没有活着的 agent，无法用压缩服务总结。' })
+  }
+  const found = compactionFor(ctx, parent)
+  if (!found.service) {
+    return sendJson(res, 503, {
+      ok: false,
+      error: '宿主与会话 preset 里都没有 compaction 服务，无法用压缩方式总结。可以改用「用当前对话总结」。',
+    })
+  }
+  const abort = new AbortController()
+  try {
+    const result = await found.service.compactNow(parent, abort.signal)
+    if (!result) {
+      // `null` 是契约里的"没有可压缩的有用历史"，不是失败，但确实没产出。
+      return sendJson(res, 409, {
+        ok: false,
+        error: '这段对话还没有可以压缩的有用历史，所以没有生成摘要。可以改用「用当前对话总结」。',
+      })
+    }
+    const text = textOfBlocks(result.summary)
+    const parsed = parseCompactionCheckpoint(text)
+    if (!parsed) {
+      const head = text.replace(/\s+/g, ' ').slice(0, 300)
+      return sendJson(res, 502, {
+        ok: false,
+        error: `压缩摘要解析不出条例字段。它写的是："${head || '(空)'}"。可以改用「用当前对话总结」。`,
+        raw: text.slice(0, 500),
+      })
+    }
+    const saved = await writeParsedClause(ctx, sessionId, parsed)
+    if (saved.error) return sendJson(res, 500, { ok: false, error: saved.error })
+    return sendJson(res, 200, {
+      ok: true,
+      via: 'compact',
+      project: saved.project,
+      record: saved.record,
+      summary: '已用压缩方式写条例',
+      note:
+        lang === 'en'
+          ? 'DSH compaction rewrote this conversation\'s history, and its checkpoint is written in English by rule — so this clause may be in English.'
+          : 'DSH 的压缩已经改写了这段对话的历史；它的 checkpoint 按规则用英文写，所以这份条例可能是英文。',
+    })
+  } catch (error) {
+    const code = error && typeof error.code === 'string' ? `（${error.code}）` : ''
+    return sendJson(res, 500, { ok: false, error: `压缩失败${code}：${String((error && error.message) || error)}` })
+  }
+}
+
+/**
  * 请模型写条例的提示词。
  *
  * **两条路的目标不同，所以提示词必须不同**——这是修一个真实故障得来的：
@@ -1043,7 +1182,7 @@ function handoffFillPrompt(lang, options = {}) {
     ? [
         first,
         '',
-        'Use the same five-part structure DSH uses for a compaction summary, because this handover is meant to be read at the start of another conversation in place of the history:',
+        'Use this five-part clause structure, which is what a project clause records (it is not DSH\'s 8-section compaction checkpoint):',
         '1. Task Overview — the user\'s core request and success criteria, and any constraints they stated',
         '2. Current State — what is done, files created or changed with paths, key artifacts',
         '3. Important Discoveries — technical constraints, decisions and their rationale, errors and how they were resolved, approaches that did not work',
@@ -1058,7 +1197,7 @@ function handoffFillPrompt(lang, options = {}) {
     : [
         first,
         '',
-        '请使用与 DSH 压缩摘要相同的五节结构，因为这份条例的用途就是"在另一个对话的开头代替这段历史被读到"：',
+        '请使用这份条例自己的五节结构（它不是 DSH 的 8 节压缩 checkpoint），因为条例的用途就是"在另一个对话的开头代替这段历史被读到"：',
         '1. Task Overview —— 用户的核心请求与成功标准，以及明确提出的约束',
         '2. Current State —— 已经完成了什么、涉及的文件与路径、关键产出物',
         '3. Important Discoveries —— 技术约束、决策与理由、遇到的错误及如何解决、试过但不成的方法',
@@ -1071,76 +1210,191 @@ function handoffFillPrompt(lang, options = {}) {
 }
 
 /**
+ * 子智能体 provider 的候选名。
+ *
+ * 实测当前 DSH（0.2.2-rc.5）：`subagents` 注册表只暴露 `getProvider(name)`，**没有 `list()`**。
+ * 所以"能不能用子智能体总结"只能按名字去问。`dsh-base` 注册的两个内置后端名字就是 `fork` 与
+ * `spawn`（两个 `dsh-subagent-*-in-process` 包的 `providerName` 默认值）；其中只有 `fork`
+ * 声明 `inheritsParentContext: true`——只有它读得到这段对话，能写出一份不空洞的条例。
+ */
+const SUBAGENT_PROVIDER_CANDIDATES = ['fork', 'spawn']
+
+/** 只报"我们会用到"的方法名，不把整个服务对象序列化给页面。 */
+const SUBAGENT_METHODS = ['list', 'getProvider', 'startActivation', 'start', 'startContinuable', 'prompt', 'sendMessage']
+
+/**
+ * 读某个 agent 所在 preset 隔离组里的服务。
+ *
+ * Web 版把 compaction 后端从宿主平面移进了每个会话的 preset（`dsh-web-app` 的 patch 对宿主那份
+ * 写了 `disabled: true`），所以 `ctx.get('compaction')` 在宿主上是取不到的——**不是服务坏了，
+ * 是它换了一个作用域**。`agentPresets.serviceFor` 是官方给出的"读某个会话所在组里的服务"入口。
+ */
+function serviceForAgent(ctx, agent, name) {
+  const presets = getService(ctx, 'agentPresets')
+  if (!presets || typeof presets.serviceFor !== 'function' || !agent) return undefined
+  try {
+    return presets.serviceFor(agent, name) || undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 找 compaction：宿主平面优先，其次当前会话的 preset。 */
+function compactionFor(ctx, agent) {
+  const direct = getService(ctx, 'compaction')
+  if (direct && typeof direct.compactNow === 'function') return { service: direct, scope: 'host' }
+  const scoped = serviceForAgent(ctx, agent, 'compaction')
+  if (scoped && typeof scoped.compactNow === 'function') return { service: scoped, scope: 'preset' }
+  return { service: undefined, scope: null }
+}
+
+/** 子智能体/压缩结果里的文本：只取 text 块，别把 tool-call 之类拼进来。 */
+function textOfBlocks(blocks) {
+  return (Array.isArray(blocks) ? blocks : [])
+    .map((block) => (block && block.type === 'text' && typeof block.text === 'string' ? block.text : ''))
+    .filter(Boolean)
+    .join('\n')
+}
+
+/**
+ * 启动一次"带着本对话上下文"的子智能体，返回它的运行句柄（`.result` / `.dispose()`）。
+ *
+ * 入口按新到旧尝试：
+ *   1. `subagents.startActivation(spec)` —— 当前 DSH 的注册表入口。provider 只要实现
+ *      `prepareContinuable`（fork 后端就是如此）就能以"父对话日志前一个完整 turn"作为 seed
+ *      起一个本地子会话；`delivery: 'caller'` 表示结果回到调用方（这个 HTTP 路由），
+ *      而不是往用户的历史里再塞一条消息。
+ *   2. `subagents.start(name, request)` / `provider.start(request)` —— 更老构建的入口。
+ *      保留它不是为了某个已知版本，而是因为"某台机器上换成了旧构建"时这条路仍可能通，
+ *      而拒绝它是零成本的失败。
+ */
+async function startForkRun({ subagents, provider, parent, prompt, label, signal }) {
+  const request = { label, prompt: [{ type: 'text', text: prompt }], parent, signal }
+  if (typeof subagents.startActivation === 'function') {
+    return subagents.startActivation(Object.assign({}, request, { provider, delivery: 'caller' }))
+  }
+  if (typeof subagents.start === 'function') return subagents.start(provider, request)
+  const impl = typeof subagents.getProvider === 'function' ? subagents.getProvider(provider) : undefined
+  if (impl && typeof impl.start === 'function') return impl.start(request)
+  throw new Error('这个 DSH 构建没有可用的子智能体启动入口')
+}
+
+/** 把一份解析结果写成这个会话所属项目的条例；写入失败时返回原因而不是抛。 */
+async function writeParsedClause(ctx, sessionId, parsed) {
+  const file = handoffsFile()
+  const { byProject } = loadRecords(file)
+  const project = await projectForSession(ctx, sessionId)
+  const record = recordFromSummary(parsed, byProject[project.key], project)
+  record.lastSessionId = sessionId
+  byProject[project.key] = record
+  const written = saveRecords(file, byProject)
+  if (!written.ok) return { error: written.error }
+  return { project, record }
+}
+
+/**
  * 一键填充所需的能力探测。
  *
  * A（用当前对话的模型总结）只需要 sessionController，那个已经在用。
- * B（用 compaction 另起一次总结）需要 `compaction` 服务，以及一个带 `session` 与 `options` 的
- * `CompactionAgentContext`——`agents.get(sessionId)` 可能就是它，但这**必须实测**：
- * 拿不到就不能提供 B，否则用户选了一个会静默失败的选项。
+ * B（用 compaction）需要 compaction 服务和一个能跑 maintenance 的 agent。当前 DSH 的 Web 版
+ *   把 compaction 后端放进了**每个会话的 preset**，宿主平面取不到——`compactionFor` 两个作用域都查。
+ * C（fork 子智能体）需要注册表上的启动入口 + 一个 `inheritsParentContext` 的 provider。
+ *   当前 DSH 有 `startActivation` 与 `fork` provider，所以这条路**现在真的能走**。
  */
 async function probeAutoFill(ctx, sessionId) {
-  const report = { sessions: false, compaction: false, agent: false, session: false, canCompact: false, detail: [] }
+  const report = {
+    sessions: false,
+    compaction: false,
+    compactionScope: null,
+    agent: false,
+    session: false,
+    canCompact: false,
+    subagentProviders: [],
+    subagentMethods: [],
+    subagentStarters: [],
+    canSubagentFill: false,
+    canStartSubagent: false,
+    canForkFill: false,
+    detail: [],
+  }
   const sessions = getService(ctx, 'sessionController')
   report.sessions = Boolean(sessions && typeof sessions.list === 'function')
   if (!report.sessions) report.detail.push('sessionController 不可用')
 
-  const compaction = getService(ctx, 'compaction')
-  report.compaction = Boolean(compaction && typeof compaction.compactNow === 'function')
-  if (!report.compaction) report.detail.push('compaction 服务不可用（B 不可用）')
-
   const agents = getService(ctx, 'agents')
+  let agent = null
   if (agents && typeof agents.get === 'function' && sessionId) {
     try {
-      const agent = agents.get(sessionId)
-      report.agent = Boolean(agent)
-      // compactNow 的契约要 `agent.session` 与 `agent.options`。
-      report.session = Boolean(agent && agent.session && typeof agent.session.append === 'function')
-      report.canCompact = report.compaction && report.agent && report.session
-      if (agent && !report.session) report.detail.push('agent 上没有可用的 session 对象')
+      agent = agents.get(sessionId) || null
     } catch (error) {
       report.detail.push(`agents.get 抛错：${String((error && error.message) || error).slice(0, 80)}`)
     }
   } else if (sessionId) {
     report.detail.push('agents 服务不可用或没有 get()')
   }
+  report.agent = Boolean(agent)
+  report.session = Boolean(agent && agent.session && typeof agent.session.append === 'function')
+  if (agent && !report.session) report.detail.push('agent 上没有可用的 session 对象')
 
-  // D：能否用**子智能体**总结（不占用主对话的上下文）。
+  const compaction = compactionFor(ctx, agent)
+  report.compaction = Boolean(compaction.service)
+  report.compactionScope = compaction.scope
+  report.canCompact = Boolean(
+    compaction.service && agent && report.session && typeof agent.runMaintenance === 'function',
+  )
+  if (!report.compaction) {
+    report.detail.push('compaction 服务在宿主与当前会话的 preset 里都没有（B 不可用）')
+  } else if (!report.canCompact && agent) {
+    report.detail.push('compaction 服务存在，但这个 agent 不能跑 maintenance（B 不可用）')
+  }
+
+  // C：能否用**子智能体**总结（不占用主对话的上下文）。
   //
   // 关键不是"有没有 provider"，而是 provider 的 `inheritsParentContext`——子智能体是否带着父对话的
   // 历史开始。**只有继承上下文的 provider 才能做这件事**：不继承的子智能体看不到这段对话，
   // 让它写交接只会编出一个空壳。所以这里如实报告每个 provider 的能力，而不是假定。
-  report.subagentProviders = []
   const subagents = getService(ctx, 'subagents')
-  // **把方法可用性也报出来**：出现过"能列出 provider，却报 start 不可用"的情况——
-  // 只看 canSubagentFill 会让人以为是环境不支持，而真正缺的只是某个具体方法。
-  report.subagentMethods = subagents
-    ? ['list', 'getProvider', 'start', 'startContinuable', 'prompt', 'sendMessage'].filter(
-        (name) => typeof subagents[name] === 'function',
-      )
-    : []
-  if (subagents && typeof subagents.list === 'function' && typeof subagents.getProvider === 'function') {
+  // **把方法可用性也报出来**：只看 canSubagentFill 会让人以为是环境不支持，而真正缺的只是某个具体方法。
+  report.subagentMethods = subagents ? SUBAGENT_METHODS.filter((name) => typeof subagents[name] === 'function') : []
+  const seen = new Set()
+  const addProvider = (name) => {
+    if (!name || seen.has(name) || !subagents || typeof subagents.getProvider !== 'function') return
+    let provider
     try {
-      for (const name of subagents.list()) {
-        const provider = subagents.getProvider(name)
-        report.subagentProviders.push({
-          name,
-          inheritsParentContext: provider ? provider.inheritsParentContext === true : false,
-          agentOptions: provider && provider.capabilities ? provider.capabilities.agentOptions === true : false,
-        })
-      }
+      provider = subagents.getProvider(name)
+    } catch {
+      return
+    }
+    if (!provider) return
+    seen.add(name)
+    report.subagentProviders.push({
+      name,
+      inheritsParentContext: provider.inheritsParentContext === true,
+      // 能跑：provider 至少要实现 start 或 prepareContinuable 之一，这是 startActivation 的前提。
+      canRun: typeof provider.start === 'function' || typeof provider.prepareContinuable === 'function',
+      agentOptions: Boolean(provider.capabilities && provider.capabilities.agentOptions),
+    })
+  }
+  if (subagents && typeof subagents.list === 'function') {
+    try {
+      for (const name of subagents.list()) addProvider(name)
     } catch (error) {
       report.detail.push(`枚举子智能体 provider 失败：${String((error && error.message) || error).slice(0, 60)}`)
     }
   }
-  report.canSubagentFill = report.subagentProviders.some((row) => row.inheritsParentContext)
-  // **能不能真的启动一个子智能体**，取决于注册表是否暴露了"启动"入口——光有 provider 不够。
-  // 实测：当前 DSH 构建只有 list/getProvider/prompt/sendMessage，没有 start/startContinuable，
-  // 所以 `fork` 填充在这种构建上**做不到**。如实报告，好过让用户点了才失败。
-  report.subagentStarters = report.subagentMethods.filter((name) => name === 'start' || name === 'startContinuable')
-  report.canStartSubagent = report.subagentStarters.length > 0
+  for (const name of SUBAGENT_PROVIDER_CANDIDATES) addProvider(name)
+
+  report.canSubagentFill = report.subagentProviders.some((row) => row.inheritsParentContext && row.canRun)
+  // 启动入口：当前构建是 registry.startActivation(spec)；老构建可能是 start / provider.start。
+  report.subagentStarters = report.subagentMethods.filter(
+    (name) => name === 'startActivation' || name === 'start' || name === 'startContinuable',
+  )
+  report.canStartSubagent = report.subagentStarters.length > 0 || report.subagentProviders.some((row) => row.canRun)
   report.canForkFill = report.canSubagentFill && report.canStartSubagent
-  if (!report.canStartSubagent) {
-    report.detail.push('这个 DSH 构建没有向插件暴露子智能体启动入口（只有 prompt / sendMessage），fork 填充不可用')
+  if (!report.canSubagentFill) {
+    report.detail.push('没有"继承父对话上下文"的子智能体 provider（fork 后端未注册），fork 填充不可用')
+  } else if (!report.canStartSubagent) {
+    report.detail.push('子智能体注册表没有 startActivation()，也没有可用的 provider.start()，fork 填充不可用')
   }
 
   // A 始终可用（只要会话服务在），因为它只是把一段文本作为提问投进对话。
@@ -1154,18 +1408,20 @@ async function probeAutoFill(ctx, sessionId) {
  * 为什么在 host 判断：能不能做取决于运行时服务在不在，换一台机器、换一个 DSH 构建，同一个选项的
  * 答案就不同。写死在页面上会变成一句谎话，而"先让人选、再在填充时拒绝"正是要消灭的那种失败。
  *
- * 只标**确定会失败**的。`compact` 需要 `compaction.compactNow`，没有这个服务时这条路一定报错，
- * 所以标出并附上原因。`fork` 刻意不标：它不会失败，只是降级成 `current` 并在返回里说明——把一条
- * 仍能用的路禁掉是另一种不准确。
+ * 只标**确定会失败**的。`compact` 现在有两个可能的作用域（宿主平面 / 会话 preset），而设置页
+ * 没有会话身份，问不出"你的 preset 里有没有"。所以只有在**两边都明确没有**时才禁用——
+ * 反过来说，把一条其实能走的路禁掉，同样是错误的信息。
  */
 function unavailableSettings(ctx) {
   const out = {}
-  const compaction = getService(ctx, 'compaction')
-  if (!compaction || typeof compaction.compactNow !== 'function') {
+  const host = getService(ctx, 'compaction')
+  const presets = getService(ctx, 'agentPresets')
+  const presetMayProvide = Boolean(presets && typeof presets.serviceFor === 'function')
+  if ((!host || typeof host.compactNow !== 'function') && !presetMayProvide) {
     out['handoff.autoFillMethod'] = {
       compact: {
-        zh: 'compaction 服务在这台机器上不可用，选它只会在填充时被拒绝，所以先禁掉。',
-        en: 'The compaction service is unavailable here, so this route could only be refused at fill time; it is disabled instead.',
+        zh: 'compaction 服务在宿主与会话 preset 里都不可用，选它只会在填充时被拒绝，所以先禁掉。',
+        en: 'No compaction service exists on the host or in a session preset, so this route could only be refused at fill time; it is disabled instead.',
       },
     }
   }
@@ -2227,11 +2483,13 @@ export function apply(ctx, config) {
       sendJson(res, 200, { ok: true, capability: report })
     })
 
-    // 一键填充：请**这个对话的模型**把这段工作总结成交接，并调用工具写下来。
-    //
-    // 为什么是"请模型调用工具"而不是"投一段提示再读回复"：DSH 的 prompt 是单向的，模型的回答是
-    // 另一条消息，插件抓不回来。所以让模型把结果**交出来**，内容直接落进项目记录，面板下一次轮询
-    // 自然看到——这也正是 DSH 自己压缩上下文时的做法（它替换历史，而不是把文本还给调用方）。
+    // 一键填充：把这段工作写成项目条例。三条路，代价不同，但都**真的能走**：
+    //   · `fork`：起一个继承本对话上下文的子智能体（DSH 的 `subagents.startActivation`），
+    //     结果作为文本交回来，宿主解析并落盘——不占用本对话的上下文。
+    //   · `compact`：用 DSH 压缩服务把这对话压成 checkpoint，再把 checkpoint 解析成条例——
+    //     会就地改写这段对话的历史。
+    //   · `current`：把提示词投进当前对话，模型随后调用工具写入。prompt 是单向的，这条路拿不到
+    //     结果，只能靠工具那一步真正落盘。
     register('/dsh-dev-env/api/handoff/fill', async (req, res) => {
       if ((req.method || 'GET').toUpperCase() !== 'POST') return sendJson(res, 405, { ok: false, error: 'POST only' })
       const body = await readJson(req)
@@ -2251,9 +2509,6 @@ export function apply(ctx, config) {
       }
 
       // 选了 `fork` 但这个构建不支持时**自动改用 `current`**，而不是拒绝。
-      //
-      // 判断变了：以前只看"有没有会继承上下文的 provider"，而那只说明**目录里有它**，不代表能让它
-      // 干活。真正需要的是"启动入口"（start / startContinuable），当前 DSH 构建没有暴露。
       // 拒绝会让用户以为插件坏了；降级并说明，功能仍然通——代价是这次填充会占用本对话的上下文，
       // 所以这一点必须写进返回里，不能悄悄发生。
       let fellBackFrom = null
@@ -2262,104 +2517,16 @@ export function apply(ctx, config) {
         method = 'current'
       }
 
-      // **fork 子智能体**：它带有父对话的上下文（provider 声明 inheritsParentContext），
-      // 所以能真读到这段对话，而**不占用主对话的上下文**——那正是用户要的。
-      // 它的输出由宿主解析落盘，**不再经过模型的 JSON 参数**：那条通道刚坏过一次。
-      if (method === 'fork') {
-        const agents = getService(scope || ctx, 'agents')
-        const subagents = getService(scope || ctx, 'subagents')
-        if (!subagents) {
-          return sendJson(res, 503, {
-            ok: false,
-            error: '当前环境没有 subagents 服务，无法用子智能体总结。可以改用「用当前对话总结」。',
-          })
-        }
-        const parent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : undefined
-        if (!parent) {
-          // 没有活着的 agent 就没有"父"可继承。如实说明，而不是换一条路悄悄做别的事。
-          return sendJson(res, 400, {
-            ok: false,
-            error: '这个对话当前没有活着的 agent，子智能体无法继承它的上下文。可以先用"用当前对话总结"。',
-          })
-        }
-        const provider = capability.subagentProviders.find((row) => row.inheritsParentContext)
-        const abort = new AbortController()
-        try {
-          const request = {
-            label: 'dev-env 条例填充',
-            // `expectText`：这条路上子智能体**返回文本**，宿主负责写入。提示词与工具过滤必须与之一致，
-            // 否则子智能体照另一条路的指示去调用工具、只回一句"已写入"，而宿主在等文本——解析失败。
-            prompt: [{ type: 'text', text: handoffFillPrompt(body.lang, { expectText: true }) }],
-            parent,
-            signal: abort.signal,
-            // 禁掉写入类工具：一是"一个写入者"，二是避免子智能体顺手改动本机的其他东西。
-            toolFilter: {
-              deny: ['dev_env_handoff_write', 'dev_env_tasks', 'write', 'edit', 'bash', 'terminal_open', 'terminal_signal'],
-            },
-          }
-          // 先走注册表；注册表没有 `start` 时退回**直接向 provider 启动**——两者最终都是同一个
-          // `SubagentRun`，只是入口不同。这样“某个构建只暴露 getProvider”也不会让这条路彻底断掉。
-          let run
-          if (typeof subagents.start === 'function') {
-            run = await subagents.start(provider.name, request)
-          } else {
-            const impl = subagents.getProvider(provider.name)
-            if (!impl || typeof impl.start !== 'function') {
-              return sendJson(res, 503, {
-                ok: false,
-                error: `provider ${provider.name} 上没有 start()，无法启动子智能体。可以改用「用当前对话总结」。`,
-              })
-            }
-            run = await impl.start(
-              Object.assign({}, request, { descriptor: { mode: 'continuable', label: 'dev-env 条例填充' } }),
-            )
-          }
-          try {
-            const result = await run.result
-            const text = (result.output || [])
-              .map((block) => (block && block.type === 'text' ? block.text : ''))
-              .filter(Boolean)
-              .join('\n')
-            const parsed = parseSummary(text)
-            if (!parsed) {
-              // 把子智能体到底说了什么带出来。只说"没有产出可解析的摘要"会让人无从判断是它没写、
-              // 还是写了格式不对——而这正是排查要分清的两件事。
-              const head = text.replace(/\s+/g, ' ').slice(0, 300)
-              return sendJson(res, 502, {
-                ok: false,
-                error: `子智能体返回的内容解析不出五节结构。它说的是："${head || '(空)'}"。可以重试，或改用「用当前对话总结」。`,
-                raw: text.slice(0, 500),
-              })
-            }
-            const file = handoffsFile()
-            const { byProject } = loadRecords(file)
-            const project = await projectForSession(scope || ctx, sessionId)
-            const record = recordFromSummary(parsed, byProject[project.key], project)
-            record.lastSessionId = sessionId
-            byProject[project.key] = record
-            const written = saveRecords(file, byProject)
-            if (!written.ok) return sendJson(res, 500, { ok: false, error: written.error })
-            return sendJson(res, 200, {
-              ok: true,
-              via: 'fork',
-              project,
-              record,
-              summary: '已由子智能体写条例',
-            })
-          } finally {
-            // 运行结束就释放，避免子智能体常驻。
-            await run.dispose().catch(() => {})
-          }
-        } catch (error) {
-          return sendJson(res, 500, { ok: false, error: `子智能体失败：${String((error && error.message) || error)}` })
-        }
-      }
+      // 两条"不经过当前对话"的路：子智能体（fork）与压缩（compact）。它们各自解析结果、写盘并返回，
+      // 所以在这里就结束，不再落到下面的 current 分支。
+      if (method === 'fork') return runForkFill({ res, ctx: scope || ctx, sessionId, lang: body.lang, capability })
+      if (method === 'compact') return runCompactFill({ res, ctx: scope || ctx, sessionId, lang: body.lang })
 
       const text = handoffFillPrompt(body.lang)
       // 走 `askDsh` 时它是**单向**的：提示词投进去，模型随后调工具写入，路由本身拿不到结果。
       // 所以这里把"用了哪条路、是否降级"写进返回，面板才能如实告诉用户这次的实际代价。
       const note = fellBackFrom
-        ? '这个 DSH 构建没有向插件暴露子智能体启动入口，已改用「用当前对话总结」。这次会占用本对话的上下文。'
+        ? '这个 DSH 构建没有可用的子智能体启动入口，已改用「用当前对话总结」。这次会占用本对话的上下文。'
         : null
       return askDsh({
         req,
@@ -2744,7 +2911,7 @@ export function apply(ctx, config) {
       ctx.tools.register({
         name: 'dev_env_handoff_write',
         description:
-          '把当前工作的项目条例（continuation summary）写入 dsh-dev-env 的项目记录，供之后在别的对话里接着做或供别的项目取用。按 DSH 压缩摘要的五节结构填写。只在用户要求生成/更新条例时调用。',
+          '把当前工作的项目条例（continuation summary）写入 dsh-dev-env 的项目记录，供之后在别的对话里接着做或供别的项目取用。按条例自己的五节结构（Task Overview / Current State / Important Discoveries / Next Steps / Context to Preserve）填写，它不是 DSH 的 8 节压缩 checkpoint。只在用户要求生成/更新条例时调用。',
         parameters: {
           type: 'object',
           additionalProperties: false,
@@ -2954,7 +3121,7 @@ export function apply(ctx, config) {
       ctx.tools.register({
         name: 'dev_env_manual',
         description:
-          '读取 dsh-dev-env 的说明书：它做什么、每个工具（dev_env_inventory / dev_env_install / dev_env_job / dev_env_handoff_write / dev_env_tasks / dev_env_manual / dev_env_state）该怎么用、所有设置项的作用、以及它在这台机器上做不到什么（winget 不可用、github 不通、compaction 不可用、面板不能启动进程）。不确定这个插件能做什么时先读它，不要猜。',
+          '读取 dsh-dev-env 的说明书：它做什么、每个工具（dev_env_inventory / dev_env_install / dev_env_job / dev_env_handoff_write / dev_env_tasks / dev_env_manual / dev_env_state）该怎么用、所有设置项的作用、以及它在这台机器上做不到什么（winget 不可用、github 不通、面板不能启动进程）。不确定这个插件能做什么时先读它，不要猜。',
         parameters: {
           type: 'object',
           additionalProperties: false,
@@ -3071,7 +3238,14 @@ export const __test = {
   normaliseRecord,
   emptyRecord,
   handoffFillPrompt,
-  probeAutoFill,}
+  probeAutoFill,
+  parseCompactionCheckpoint,
+  startForkRun,
+  textOfBlocks,
+  compactionFor,
+  serviceForAgent,
+  writeParsedClause,
+  unavailableSettings,}
 
 // ----------------------------------------------------------------- http helpers
 

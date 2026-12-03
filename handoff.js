@@ -370,6 +370,112 @@ export function parseSummary(text) {
 }
 
 /**
+ * DSH 压缩摘要的固定节名——来自 `compaction-basic` 的 `COMPACTION_INSTRUCTION`。
+ *
+ * 它和本插件的五节格式**不是同一套**：DSH 的 checkpoint 有 8 节，而且规则要求用英文写。
+ * 所以不能拿 `parseSummary` 硬套：那会把 8 节全塞进 overview，正文里的列表项还会混进 todo。
+ */
+const COMPACTION_SECTIONS = [
+  ['primary request and intent', 'summary'],
+  ['key technical concepts', 'concepts'],
+  ['files and code', 'files'],
+  ['errors and fixes', 'errors'],
+  ['pending jobs', 'todo'],
+  ['current work', 'doing'],
+  ['next step', 'next'],
+  ['critical context', 'preserve'],
+]
+
+/** 一行是不是压缩摘要的节标题；是就返回它对应的内部字段名。 */
+function compactionHeading(line) {
+  // 只认 Markdown 标题或整行加粗：正文句子里也可能出现 "next step" 这样的词。
+  const match = /^\s*#{1,6}\s*(.+?)\s*$/.exec(line) || /^\s*\*\*(.+?)\*\*\s*$/.exec(line)
+  if (!match) return null
+  const text = match[1].toLowerCase().replace(/[^a-z ]+/g, ' ').replace(/\s+/g, ' ').trim()
+  const found = COMPACTION_SECTIONS.find(([name]) => text === name)
+  return found ? found[1] : null
+}
+
+/**
+ * 把 `compaction.compactNow()` 返回的 checkpoint 解析成条例字段。
+ *
+ * 返回的形状与 `parseSummary` 相同，所以两条路可以共用 `recordFromSummary`。
+ * 映射不是逐字翻译，而是"这一节回答条例里的哪个问题"：
+ *   · Primary Request and Intent → summary（目标与约束）
+ *   · Files and Code → done（改动过的文件就是产出物）
+ *   · Key Technical Concepts + Errors and Fixes → discoveries（经验与坑）
+ *   · Pending Jobs → todo；Current Work → doing；Next Step → next
+ *   · Critical Context → preserve（决定、约束、用户偏好）
+ * 认不出任何节标题时退回五节解析：格式变了也不能把内容整份丢掉。
+ */
+export function parseCompactionCheckpoint(text) {
+  const raw = typeof text === 'string' ? text : ''
+  if (!raw.trim()) return null
+  const body = raw.replace(/<\/?compacted-summary>/gi, '').trim()
+  const buckets = new Map()
+  let current = null
+  let sawHeading = false
+  for (const line of body.split(/\r?\n/)) {
+    const key = compactionHeading(line)
+    if (key) {
+      sawHeading = true
+      current = key
+      if (!buckets.has(key)) buckets.set(key, [])
+      // 标题行自己带内容时（`## Next Step: 跑测试`）冒号后的部分要留下。
+      const rest = line.replace(/^\s*#{1,6}\s*/, '').replace(/^\*\*|\*\*$/g, '')
+      const after = /[:：]\s*(.+)$/.exec(rest)
+      if (after && after[1].trim()) buckets.get(key).push(after[1].trim())
+      continue
+    }
+    if (current) buckets.get(current).push(line)
+  }
+  if (!sawHeading) return parseSummary(body)
+
+  /** 列表项。`(none)` 是"这一节确实没有内容"的固定写法，不是一条待办。 */
+  const items = (key) => {
+    const out = []
+    for (const line of buckets.get(key) || []) {
+      const bullet = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line)
+      if (!bullet) continue
+      const value = bullet[1].trim()
+      if (!value || /^\(none\)$/i.test(value)) continue
+      out.push(value)
+    }
+    return out
+  }
+  /** 段落：去掉列表符号后按行拼接。 */
+  const prose = (key) => {
+    const rows = []
+    for (const line of buckets.get(key) || []) {
+      // 先去掉列表符号再判断 `(none)`：DSH 把它写成 `- (none)`，带符号时正则匹配不到。
+      const value = line.trim().replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')
+      if (!value || /^\(none\)$/i.test(value)) continue
+      rows.push(value)
+    }
+    return rows.join('\n')
+  }
+
+  const parsed = {
+    summary: prose('summary'),
+    done: items('files'),
+    discoveries: [prose('concepts'), prose('errors')].filter(Boolean).join('\n\n'),
+    todo: items('todo'),
+    doing: items('doing'),
+    next: items('next').join(' '),
+    preserve: prose('preserve'),
+  }
+  const empty =
+    !parsed.summary &&
+    !parsed.discoveries &&
+    !parsed.preserve &&
+    !parsed.next &&
+    !parsed.todo.length &&
+    !parsed.done.length &&
+    !parsed.doing.length
+  return empty ? null : parsed
+}
+
+/**
  * 把解析出来的五节写成一份记录。**保留已有的任务 id**：按文字匹配，匹配上的沿用原 id 与原顺序，
  * 这样一次自动填充不会把用户手动排好的优先级和刚打的标签冲掉。
  */
@@ -453,17 +559,12 @@ export function clausePrompt(handoff, lang, options = {}) {
 export function handoffPrompt(handoff, lang) {
   const english = lang === 'en'
   if (isHandoffEmpty(handoff)) return null
-  // 核心：用 **DSH 自带的压缩摘要格式**，而不是自己发明一套标记。
+  // 五节结构是**这份条例自己的**格式，不是 DSH 压缩摘要的格式：DSH 0.2.x 的 compaction
+  // checkpoint 是 8 节英文（Primary Request and Intent…），由 `parseCompactionCheckpoint` 单独解析。
+  // 这里保留五节，是因为条例要回答的就是这五个问题（目标 / 已完成 / 经验 / 待办 / 要保留的上下文），
+  // 而不是为了和 DSH 的 checkpoint 同构——那个同构的说法在 0.2 之后已经不成立了。
   //
-  // 依据是 DSH 的 `DEFAULT_SUMMARY_PROMPT`（CompactionControl）——它要求模型产出五节、并
-  // "Wrap your summary in <summary></summary> tags"，用途写明是"对话历史将被这段摘要替换"。
-  // 交接要做的事**和它一模一样**，所以同构就意味着：新对话收到这份东西，等效于这段历史本来就是
-  // 这样被压缩进来的，模型不需要为它重新学一种格式。
-  //
-  // 节名刻意用英文，和 DSH 原文一致；正文可以是中文。这是 **format 与 content 分层**：
-  // 格式两侧都认得，内容各写各的语言。
-  // 五节照 DSH 原文的节名与顺序。缺的节宁可**留标题不写内容**，也不省略标题：DSH 的压缩摘要
-  // 总是五节齐全，节名缺失会让"这份东西是压缩摘要"这个信号变弱，而信号正是复用它格式的理由。
+  // 节名刻意用英文，正文可以是中文。这是 **format 与 content 分层**：格式固定，内容各写各的语言。
   // 任务现在是对象：这里把文字取出来。**已勾选的不再进"下一步"**——它们已经完成了，
   // 混在里面会让接手者以为还要做。
   const taskText = (row) => (row && typeof row === 'object' ? row.text : String(row))

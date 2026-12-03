@@ -200,7 +200,7 @@ window.__ModuleLoader__.load({
       settingsUnsaved: '未保存',
       settingsUnavailable: '这台机器上不可用：',
       manualTitle: 'Dev Env 说明书',
-      methodFork: '用子智能体总结（不占用本对话上下文，需要 DSH 暴露启动入口）',
+      methodFork: '用子智能体总结（不占用本对话上下文）',
       methodCurrent: '用当前对话总结（默认，会占用本对话上下文）',
       methodCompact: '用 DSH 压缩服务总结（会就地压缩这段对话）',
       speed: '速率',
@@ -423,7 +423,7 @@ window.__ModuleLoader__.load({
       settingsUnsaved: 'Not saved',
       settingsUnavailable: 'Unavailable on this machine: ',
       manualTitle: 'Dev Env manual',
-      methodFork: 'Summarise with a subagent (costs no main context, needs DSH to expose a starter)',
+      methodFork: 'Summarise with a subagent (costs no main context)',
       methodCurrent: 'Summarise in this conversation (default, spends this context)',
       methodCompact: 'Use DSH compaction (which rewrites this conversation)',
       speed: 'rate',
@@ -982,7 +982,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /** 一键填充：请一个**继承本对话上下文**的子智能体写出条例（或退回用当前对话）。 */
+      /** 一键填充：让子智能体 / 压缩服务写条例，或退回用当前对话。 */
       const fill = async () => {
         setFilling(true)
         setError(null)
@@ -992,7 +992,9 @@ window.__ModuleLoader__.load({
           const capability = (await api(`/handoff/capability?sessionId=${encodeURIComponent(sessionId)}`)).capability || {}
           const preferred = (settings && settings['handoff.autoFillMethod']) || 'fork'
           // 设置里选的那条不可用时，退回"用当前对话"并**说明**，不假装那条成了。
-          const method = preferred === 'fork' && !capability.canSubagentFill
+          // `canForkFill` 才是"能真的起一个继承上下文的子智能体"，只看 `canSubagentFill`
+          // 会在只有 provider、没有启动入口的旧构建上把用户送去一个必然降级的请求。
+          const method = preferred === 'fork' && !capability.canForkFill
             ? 'current'
             : preferred === 'compact' && !capability.canCompact
               ? 'current'
@@ -1002,10 +1004,12 @@ window.__ModuleLoader__.load({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ sessionId, method, lang: currentLang }),
           })
-          // `fork` 是**同步**完成的：它直接把新记录还给我，所以立刻显示，也能确认真的写入了。
+          // `fork` / `compact` 是**同步**完成的：它们直接把新记录还给我，所以立刻显示，也能确认真的写入了。
           if (payload.record) {
             setProject(payload.project || project)
             setRecord(payload.record)
+            // 宿主解析落盘的两条路也可能带回一句必须显示的话（例如压缩摘要按规则用英文写）。
+            setFillNote(typeof payload.note === 'string' && payload.note ? payload.note : null)
             setFilled(true)
           } else {
             // `current` 是异步的（模型随后才调工具），只能先说"已请它写"。

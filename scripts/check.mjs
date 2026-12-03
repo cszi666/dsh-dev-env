@@ -74,6 +74,28 @@ const assert = (condition, message) => {
 }
 
 /**
+ * Like `check`, but for the handful of probes that are async (they read a live service contract).
+ *
+ * `check` deliberately stays synchronous: if an async function were handed to it, `fn()` would return a
+ * promise that is never awaited and the check would print `ok` before running. A silent false pass is
+ * worse than no test, so async cases go through this runner and are awaited at the call site.
+ */
+async function checkAsync(name, fn) {
+  try {
+    const result = await fn()
+    if (result === false) {
+      failures += 1
+      console.error(`  FAIL  ${name}`)
+    } else {
+      console.log(`  ok    ${name}`)
+    }
+  } catch (error) {
+    failures += 1
+    console.error(`  FAIL  ${name}\n        ${error && error.message ? error.message : error}`)
+  }
+}
+
+/**
  * Run the whole self-check in a known environment.
  *
  * `DSH_DEV_ENV_ROOTS` is a documented user setting — it is how someone points the scanner at a tool
@@ -1188,10 +1210,10 @@ check('an enum setting only accepts its listed values, and defaults to one that 
   const def = SETTING_DEFS.find((row) => row.key === 'handoff.autoFillMethod')
   assert(def, 'handoff.autoFillMethod should exist')
   assert(def.type === 'enum' && Array.isArray(def.values), 'it should be an enum with listed values')
-  // The default must be a route that works on an arbitrary build. `fork` is cheaper — it spends none of the
-  // main context — but it needs DSH to expose a subagent starter, which the current build does not, so it
-  // shipped as a default that failed on first use. `current` always works.
-  assert(def.default === 'current', `the default should be the route that always works, got ${def.default}`)
+  // DSH 0.2.x exposes `subagents.startActivation` and ships the in-process `fork` backend, so `fork` really
+  // works now and is the default: it is the only route that spends none of the context the user is short
+  // of. A build without a starter falls back to `current` at fill time and says so (capability probe).
+  assert(def.default === 'fork', `the default should be the cheapest real route, got ${def.default}`)
   assert(def.values.includes('fork') && def.values.includes('current') && def.values.includes('compact'),
     `all three routes should be offered, got ${JSON.stringify(def.values)}`)
 
@@ -1200,13 +1222,13 @@ check('an enum setting only accepts its listed values, and defaults to one that 
   assert(normaliseSettings({ 'handoff.autoFillMethod': 'fork' })['handoff.autoFillMethod'] === 'fork')
   for (const bad of ['Fork', 'FORK', 'other', '', 1, null, true, {}]) {
     const got = normaliseSettings({ 'handoff.autoFillMethod': bad })['handoff.autoFillMethod']
-    assert(got === 'current', `${JSON.stringify(bad)} should fall back to current, got ${JSON.stringify(got)}`)
+    assert(got === 'fork', `${JSON.stringify(bad)} should fall back to the default, got ${JSON.stringify(got)}`)
   }
   // The setting must be reachable from the settings page, which is the only place a user can change it.
   const items = settingsView(null, 'zh').groups.flatMap((group) => group.items)
   const shown = items.find((row) => row.key === 'handoff.autoFillMethod')
   assert(shown, 'the fill method must appear on the settings page')
-  assert(shown.value === 'current', 'the page should show the default')
+  assert(shown.value === 'fork', 'the page should show the default')
   // The candidate values must reach the page: a select with no options is a control that exists and
   // cannot be used, which is worse than no control. This was missing on the first pass.
   assert(Array.isArray(shown.values) && shown.values.length === 3,
@@ -1249,6 +1271,23 @@ check('a candidate the host proved unusable is marked, and only real candidates 
   const fillEn = en.groups.flatMap((group) => group.items).find((row) => row.key === 'handoff.autoFillMethod')
   assert(fillEn.unavailable.length === 1 && fillEn.unavailable[0].reason === 'no compaction service on this machine',
     'the English page should carry the English reason')
+})
+
+check('the settings page only disables compact when no scope can provide it', () => {
+  // The Web build keeps compaction in each session's preset, so a missing host-plane service is NOT proof
+  // that the route cannot work. Disabling it there would be the same kind of wrong as enabling a route
+  // that always fails — both tell the user something untrue about their machine.
+  const ctxWith = (services) => ({ get: (name) => services[name] })
+  const mark = (ctx) => __test.unavailableSettings(ctx)['handoff.autoFillMethod']
+  assert(mark(ctxWith({}))?.compact !== undefined, 'with no compaction anywhere it must be disabled')
+  assert(
+    mark(ctxWith({ agentPresets: { serviceFor: () => undefined } })) === undefined,
+    'a preset registry may provide compaction, so the option must stay enabled',
+  )
+  assert(
+    mark(ctxWith({ compaction: { compactNow: async () => null } })) === undefined,
+    'a host-plane compaction service means the option is available',
+  )
 })
 
 check('settings round-trip through a file, and a corrupt file falls back', () => {
@@ -1780,14 +1819,19 @@ check('the manual covers every tool, setting and known limit — and cannot sile
   const limits = MANUAL_SECTIONS.find((row) => row.id === 'limits')
   assert(limits, 'the limits section must exist')
   const limitsZh = limits.body.zh.join('\n')
-  for (const fact of ['winget', 'github', 'compaction', '启动进程', 'JSON', '子智能体启动入口']) {
+  for (const fact of ['winget', 'github', 'compaction', '启动进程', 'JSON', 'startActivation']) {
     assert(limitsZh.includes(fact), `the limits section should state the ${fact} limitation`)
   }
-  // The fill-method default moved from `fork` to `current` (fork needs a starter this build lacks). The
-  // manual called fork the default for as long as the code had stopped doing so — a reader cannot spot
-  // that, so it is guarded by name rather than by hoping.
-  assert(!/`fork`（默认/.test(manualText('zh').text), 'the manual must not call fork the default; current is')
-  assert(!/`fork` \(default/.test(manualText('en').text), 'the English manual must not call fork the default either')
+  // The fill-method default is a moving fact, and the manual drifted from it once already. Guard the two
+  // together instead of pinning one value: whichever the setting says is the default, the manual must say.
+  const fillDefault = SETTING_DEFS.find((row) => row.key === 'handoff.autoFillMethod').default
+  if (fillDefault === 'fork') {
+    assert(/`fork`（默认/.test(manualText('zh').text), 'the manual must call fork the default when the setting does')
+    assert(/`fork` \(default/.test(manualText('en').text), 'the English manual must call fork the default too')
+  } else {
+    assert(!/`fork`（默认/.test(manualText('zh').text), `the manual must not call fork the default; ${fillDefault} is`)
+    assert(!/`fork` \(default/.test(manualText('en').text), `the English manual must not call fork the default either`)
+  }
 })
 
 check('the manual text is generated from the same data the page renders', () => {
@@ -1947,14 +1991,158 @@ check('the two fill routes ask for different things, because they deliver differ
     }
   }
 
-  // The fork branch must not leave the write tool available, or the subagent can do both and the parse
-  // still sees only "已写入".
+  // The fork branch's delivery channel is the child's **text**: its prompt is the expectText one, and the
+  // result comes back to the caller instead of being posted into the user's history.
   const index = readFileSync(path.join(ROOT, 'index.js'), 'utf8')
-  const forkAt = index.indexOf("label: 'dev-env 条例填充'")
-  assert(forkAt > 0, 'the fork call should be identifiable')
-  const body = index.slice(forkAt, forkAt + 900)
-  assert(/deny:/.test(body), 'the fork route should deny tools rather than allow a write')
-  assert(!/allow:\s*\[[^\]]*dev_env_handoff_write/.test(body), 'the fork route must not allow the write tool')
+  const runnerAt = index.indexOf('async function startForkRun')
+  assert(runnerAt > 0, 'the fork runner should be a named function')
+  const runner = index.slice(runnerAt, runnerAt + 1200)
+  assert(/startActivation/.test(runner), 'the fork runner should use the registry startActivation entry')
+  assert(/delivery: 'caller'/.test(runner), 'the fork child must deliver its result to the caller, not the parent session')
+  assert(!/toolFilter/.test(index), 'toolFilter is not part of the current SubagentStartRequest')
+  assert(index.includes('handoffFillPrompt(lang, { expectText: true })'), 'the fork route should ask for text')
+})
+
+// ---------------------------------------------------------------- live-contract probes
+// These run the real probe functions against fake services shaped exactly like DSH 0.2.x reports them.
+// The important change: the registry has **no `list()`** any more, so a test that only covers `list()`
+// would pass while the live route stays broken — which is how the previous version shipped.
+
+/** The smallest ctx `probeAutoFill` reads: one `get(name)` returning the service or undefined. */
+function liveCtx({ agent, subagents, compaction, presets, sessions }) {
+  const services = {
+    sessionController: sessions === undefined ? { list: async () => ({ items: [] }) } : sessions,
+    agents: { get: () => agent },
+    subagents,
+    compaction,
+    agentPresets: presets,
+  }
+  return { get: (name) => services[name] }
+}
+
+check('a DSH compaction checkpoint maps onto the clause fields', () => {
+  // DSH 0.2.x writes an **8-section English** checkpoint, not the plugin's five-section format. Feeding it
+  // to parseSummary would cram every section into the overview and turn prose bullets into fake tasks.
+  const text = [
+    '<compacted-summary>',
+    '## Primary Request and Intent',
+    '- build the env inspector',
+    '',
+    '## Key Technical Concepts',
+    '- cordis services and slots',
+    '',
+    '## Files and Code',
+    '- index.js: added the capability probe',
+    '',
+    '## Errors and Fixes',
+    '- EPERM from piped stdio: used inherit instead',
+    '',
+    '## Pending Jobs',
+    '- wire the tests',
+    '',
+    '## Current Work',
+    '- writing the manual',
+    '',
+    '## Next Step',
+    '- run npm test',
+    '',
+    '## Critical Context',
+    '- the user writes Chinese',
+    '- (none)',
+    '</compacted-summary>',
+  ].join('\n')
+  const parsed = __test.parseCompactionCheckpoint(text)
+  assert(parsed, 'the checkpoint should parse')
+  assert(parsed.summary.includes('build the env inspector'), `summary: ${JSON.stringify(parsed.summary)}`)
+  assert(parsed.done.length === 1 && parsed.done[0].includes('index.js'), `done: ${JSON.stringify(parsed.done)}`)
+  assert(parsed.discoveries.includes('cordis services') && parsed.discoveries.includes('EPERM'), 'discoveries need both sections')
+  assert(parsed.todo[0] === 'wire the tests', `todo: ${JSON.stringify(parsed.todo)}`)
+  assert(parsed.doing[0] === 'writing the manual', `doing: ${JSON.stringify(parsed.doing)}`)
+  assert(parsed.next === 'run npm test', `next: ${JSON.stringify(parsed.next)}`)
+  assert(parsed.preserve.includes('the user writes Chinese'), 'preserve')
+  assert(!JSON.stringify(parsed).includes('(none)'), 'the "(none)" marker is not content')
+
+  // An unrecognised format still yields content rather than an empty record.
+  const legacy = __test.parseCompactionCheckpoint('1. Task Overview\n做完的事\n\n4. Next Steps\n- 跑测试')
+  assert(legacy && legacy.summary === '做完的事', `a five-section fallback should still parse: ${JSON.stringify(legacy)}`)
+})
+
+await checkAsync('the capability probe finds the fork provider by name and a preset-scoped compaction', async () => {
+  const forkProvider = {
+    inheritsParentContext: true,
+    capabilities: { agentOptions: true },
+    prepareContinuable: async () => ({}),
+  }
+  const subagents = {
+    // No `list()`: this is the shape DSH 0.2.x actually exposes.
+    getProvider: (name) => (name === 'fork' ? forkProvider : undefined),
+    startActivation: async () => ({ result: Promise.resolve({ output: [] }) }),
+  }
+  const agent = { session: { append() {} }, runMaintenance: async (fn) => fn() }
+  const compaction = { compactNow: async () => null }
+  const presets = { serviceFor: (_agent, name) => (name === 'compaction' ? compaction : undefined) }
+  const report = await __test.probeAutoFill(liveCtx({ agent, subagents, presets }), 's-1')
+  assert(report.canForkFill === true, `fork fill should be available: ${JSON.stringify(report)}`)
+  assert(report.subagentProviders.some((row) => row.name === 'fork' && row.inheritsParentContext === true), 'fork must be listed')
+  assert(report.subagentStarters.includes('startActivation'), 'startActivation must count as a starter')
+  // The compaction backend lives in the agent's preset on the Web build; the host-plane lookup finds nothing.
+  assert(report.compactionScope === 'preset', `expected preset scope, got ${JSON.stringify(report.compactionScope)}`)
+  assert(report.canCompact === true, `preset compaction should be usable: ${JSON.stringify(report)}`)
+})
+
+await checkAsync('a build whose only provider does not inherit context refuses fork fill and says why', async () => {
+  const spawn = { inheritsParentContext: false, capabilities: {}, prepareContinuable: async () => ({}) }
+  const subagents = { getProvider: (name) => (name === 'spawn' ? spawn : undefined), startActivation: async () => ({}) }
+  const agent = { session: { append() {} }, runMaintenance: async (fn) => fn() }
+  const report = await __test.probeAutoFill(liveCtx({ agent, subagents }), 's-1')
+  assert(report.canSubagentFill === false, 'a fresh child cannot see this conversation, so it cannot write its clause')
+  assert(report.canForkFill === false, 'fork fill must not be claimed')
+  assert(report.detail.some((line) => line.includes('继承父对话上下文')), `the reason must name the missing property: ${JSON.stringify(report.detail)}`)
+})
+
+await checkAsync('the fork runner starts a caller-delivered child and reports its text', async () => {
+  const calls = []
+  const subagents = {
+    startActivation: async (spec) => {
+      calls.push(spec)
+      return { result: Promise.resolve({ output: [{ type: 'text', text: '五节正文' }], stopReason: 'completed' }), dispose: async () => {} }
+    },
+  }
+  const run = await __test.startForkRun({
+    subagents,
+    provider: 'fork',
+    parent: { id: 'p-1' },
+    prompt: '写条例',
+    label: 'dev-env 条例填充',
+    signal: new AbortController().signal,
+  })
+  assert(calls.length === 1, `expected one startActivation call, got ${calls.length}`)
+  assert(calls[0].provider === 'fork', 'the spec must name the provider')
+  assert(calls[0].delivery === 'caller', "the result must come back to the caller, not the user's session")
+  assert(Array.isArray(calls[0].prompt) && calls[0].prompt[0].text === '写条例', 'the prompt must be one text block')
+  assert(__test.textOfBlocks((await run.result).output) === '五节正文', 'the text blocks must be joined')
+})
+
+await checkAsync('the fork runner still works on a build that only exposes provider.start', async () => {
+  const started = []
+  const impl = {
+    start: async (request) => {
+      started.push(request)
+      return { result: Promise.resolve({ output: [{ type: 'text', text: '旧构建的文本' }] }), dispose: async () => {} }
+    },
+  }
+  const subagents = { getProvider: () => impl }
+  const run = await __test.startForkRun({
+    subagents,
+    provider: 'fork',
+    parent: { id: 'p-1' },
+    prompt: '写条例',
+    label: 'dev-env 条例填充',
+    signal: new AbortController().signal,
+  })
+  assert(started.length === 1, 'the provider fallback must be attempted')
+  assert(started[0].parent.id === 'p-1', 'the parent must be forwarded')
+  assert(__test.textOfBlocks((await run.result).output) === '旧构建的文本', 'the legacy run must still return text')
 })
 
 check('reading a record does not rewrite its timestamp', () => {
@@ -2016,19 +2204,16 @@ check('clearing a clause keeps its identity and its tags', () => {
   }
 })
 
-check('the fork route reports what is missing instead of a vague refusal', () => {
-  // Measured on the live host: the fill returned 503 "子智能体服务不可用" while the capability probe listed
-  // two providers — because the registry lacked `start` but had `list` and `getProvider`. A refusal that
-  // does not name the missing member sends the reader to the wrong conclusion, so the probe now reports
-  // which subagent methods exist and the route falls back to the provider instead of refusing.
+check('both host-parsed fill routes report the outcome they actually got', () => {
+  // Both routes write the record themselves, so their honesty is in the response: a child that stopped
+  // abnormally must be named, and a body that does not parse must be shown rather than swallowed.
   const index = readFileSync(path.join(ROOT, 'index.js'), 'utf8')
   assert(/subagentMethods/.test(index), 'the capability probe should report which subagent methods exist')
-  const at = index.indexOf("label: 'dev-env 条例填充'")
-  assert(at > 0, 'the fork call should be identifiable')
-  const body = index.slice(at - 2500, at + 2500)
-  assert(/typeof subagents\.start === 'function'/.test(body), 'the route should branch on whether start exists')
-  assert(/impl\.start/.test(body), 'the route should fall back to the provider implementation')
-  assert(/descriptor: \{ mode: 'continuable'/.test(body), 'the provider fallback needs a resolved descriptor')
+  assert(index.includes("via: 'fork'") && index.includes("via: 'compact'"), 'each route must report which one ran')
+  assert(/stopReason/.test(index), 'an abnormal subagent stop must be reported, not parsed as an empty summary')
+  assert(/parseCompactionCheckpoint/.test(index), 'the compact route must use the checkpoint parser')
+  // A result of `null` is the contract's "nothing useful to compact" — it is a distinct outcome, not success.
+  assert(/result === null|!result/.test(index), 'a null compaction result must not be treated as a written clause')
 })
 
 // ------------------------------------------------------------------ packaging
